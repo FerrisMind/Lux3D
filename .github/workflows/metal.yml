@@ -2,19 +2,6 @@ name: Metal
 
 on:
   workflow_dispatch:
-  push:
-    branches: [main]
-    paths:
-      - "crates/**"
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - ".github/workflows/metal.yml"
-  pull_request:
-    paths:
-      - "crates/**"
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - ".github/workflows/metal.yml"
 
 concurrency:
   group: metal-${{ github.ref }}
