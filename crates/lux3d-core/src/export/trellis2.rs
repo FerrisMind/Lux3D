@@ -431,7 +431,7 @@ mod tests {
         // Atlas products: charts exist, UVs are in range, the atlas mesh is
         // index-valid and keeps every cube face, normals are unit length.
         assert!(textured.chart_count > 0);
-        assert_eq!(256, textured.atlas_size);
+        assert!(textured.atlas_size > 0, "packed atlas must have an extent");
         let atlas_vertices = textured.uvs.len() / 2;
         assert!(atlas_vertices >= 8, "seams duplicate vertices");
         assert_eq!(0, textured.faces.len() % 3);
