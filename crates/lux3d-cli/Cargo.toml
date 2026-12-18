@@ -6,7 +6,6 @@ license.workspace = true
 rust-version.workspace = true
 authors.workspace = true
 description = "CLI routing for the CUDA-first Pi3, Pi3X, and TripoSR runtime."
-homepage.workspace = true
 repository.workspace = true
 keywords.workspace = true
 categories.workspace = true

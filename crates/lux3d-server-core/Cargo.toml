@@ -6,7 +6,6 @@ license.workspace = true
 rust-version.workspace = true
 authors.workspace = true
 description = "Embeddable OpenAI-style HTTP server for Lux3D point-cloud and mesh generation."
-homepage.workspace = true
 repository.workspace = true
 keywords = ["3d", "generation", "candle", "axum", "server"]
 categories = ["web-programming::http-server", "science"]

@@ -6,7 +6,6 @@ license.workspace = true
 rust-version.workspace = true
 authors.workspace = true
 description = "Core CUDA-first inference runtime, contracts, and export tooling for Pi3, Pi3X, and TripoSR."
-homepage.workspace = true
 repository.workspace = true
 keywords.workspace = true
 categories.workspace = true

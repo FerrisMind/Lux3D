@@ -6,7 +6,6 @@ license.workspace = true
 rust-version.workspace = true
 authors.workspace = true
 description = "Standalone HTTP server for the Lux3D / candle-3d reconstruction runtime."
-homepage.workspace = true
 repository.workspace = true
 keywords = ["3d", "reconstruction", "server", "axum"]
 categories = ["command-line-utilities", "web-programming::http-server"]
