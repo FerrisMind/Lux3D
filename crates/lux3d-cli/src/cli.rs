@@ -3888,6 +3888,10 @@ fn run_triposr(
     let t1 = std::time::Instant::now();
     let inference = pipeline.infer_from_path(source, device)?;
     if stage_time {
+        // Stage timings are reported per pipeline stage; wait for queued
+        // device work so infer's GPU time is attributed to infer rather than
+        // bleeding into the mesh stage's first readback.
+        let _ = device.synchronize();
         eprintln!("[stage] infer: {:.2}s", t1.elapsed().as_secs_f64());
     }
     let t2 = std::time::Instant::now();
@@ -3909,6 +3913,7 @@ fn run_triposr(
         query_chunk,
     )?;
     if stage_time {
+        let _ = device.synchronize();
         eprintln!("[stage] mesh: {:.2}s", t2.elapsed().as_secs_f64());
     }
     let t3 = std::time::Instant::now();
