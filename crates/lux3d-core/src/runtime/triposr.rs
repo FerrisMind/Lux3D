@@ -331,7 +331,7 @@ impl TripoSrPipeline {
             threshold,
             chunk_size,
         )?;
-        let mesh_cpu = self.geometry.assemble_cpu(&density_grid)?;
+        let mesh_cpu = self.geometry.assemble_cpu_owned(density_grid)?;
         let vertex_colors = self.neural.sample_vertex_colors_cpu(
             self,
             scene_codes,
