@@ -125,6 +125,11 @@ impl Module for PatchEmbed {
     }
 }
 
+/// Upper bound on cached interpolated positional-embedding shapes, mirroring
+/// VGGT's `POS_EMBED_CACHE_CAP`. The cache is cleared when a new shape would
+/// exceed the cap so long-running servers with varying resolutions stay bounded.
+const POS_EMBED_CACHE_CAP: usize = 16;
+
 #[derive(Debug)]
 pub struct Pi3DinoEncoder {
     patch_embed: PatchEmbed,
@@ -209,10 +214,14 @@ impl Pi3DinoEncoder {
             xs.device(),
         )?;
         let interpolated = Tensor::cat(&[&class_pos_embed, &patch_pos_embed], 1)?;
-        self.interpolated_pos_encoding_cache
+        let mut cache = self
+            .interpolated_pos_encoding_cache
             .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .insert(cache_key, interpolated.clone());
+            .unwrap_or_else(|poison| poison.into_inner());
+        if cache.len() >= POS_EMBED_CACHE_CAP {
+            cache.clear();
+        }
+        cache.insert(cache_key, interpolated.clone());
         Ok(interpolated)
     }
 
