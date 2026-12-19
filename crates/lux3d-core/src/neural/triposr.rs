@@ -81,6 +81,7 @@ impl TripoNeuralStage {
         let device = scene_code.device().clone();
         let total_positions = (resolution as usize).pow(3);
         let step = chunk_size.max(1);
+        let planes = pipeline.prepare_triplanes(&scene_code)?;
         let mut density_chunks = Vec::new();
         let mut query_positions = Vec::with_capacity(step * 3);
         let mut start = 0usize;
@@ -105,7 +106,11 @@ impl TripoNeuralStage {
             // sweep and cost ~40% of the TripoSR mesh stage on Vulkan. The
             // full grid is only 4 bytes per cell, so cat once and download
             // once.
-            density_chunks.push(pipeline.query_triplane_density(&scene_code, &query_chunk, len)?);
+            density_chunks.push(pipeline.query_triplane_density_prepared(
+                &planes,
+                &query_chunk,
+                len,
+            )?);
             start += len;
         }
         let density_refs = density_chunks.iter().collect::<Vec<_>>();
@@ -142,6 +147,7 @@ impl TripoNeuralStage {
             }
         })?;
         let step = chunk_size.max(1);
+        let planes = pipeline.prepare_triplanes(&scene_code)?;
         let vertex_count = vertices.len() / 3;
         let mut color_chunks = Vec::new();
         let mut start = 0usize;
@@ -160,7 +166,11 @@ impl TripoNeuralStage {
             // Same one-download strategy as the density grid: the color pass
             // runs over the final mesh bounds and does not need a per-chunk
             // blocking readback.
-            color_chunks.push(pipeline.query_triplane_color(&scene_code, &vertex_tensor, len)?);
+            color_chunks.push(pipeline.query_triplane_color_prepared(
+                &planes,
+                &vertex_tensor,
+                len,
+            )?);
             start += len;
         }
         let color_refs = color_chunks.iter().collect::<Vec<_>>();

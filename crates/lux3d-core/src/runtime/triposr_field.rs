@@ -13,7 +13,7 @@ struct PreparedPlane {
 }
 
 #[derive(Debug)]
-struct PreparedTriplanes {
+pub(crate) struct PreparedTriplanes {
     xy: PreparedPlane,
     xz: PreparedPlane,
     yz: PreparedPlane,
@@ -25,9 +25,20 @@ pub(super) fn query_triplane_chunked<D: TriplaneDecoder>(
     decoder: &D,
     chunk_size: usize,
 ) -> CandleResult<(Tensor, Tensor, Tensor)> {
+    let planes = prepare_triplanes(scene_code)?;
+    query_triplane_chunked_prepared(&planes, positions, decoder, chunk_size)
+}
+
+/// `query_triplane_chunked` on planes that were prepared once by the caller, so
+/// a multi-chunk sweep does not re-transpose the three planes per chunk.
+pub(super) fn query_triplane_chunked_prepared<D: TriplaneDecoder>(
+    planes: &PreparedTriplanes,
+    positions: &Tensor,
+    decoder: &D,
+    chunk_size: usize,
+) -> CandleResult<(Tensor, Tensor, Tensor)> {
     let leading_dims = positions.dims();
     let flat = positions.reshape((positions.elem_count() / 3, 3))?;
-    let planes = prepare_triplanes(scene_code)?;
     let mut feature_chunks = Vec::new();
     let mut density_chunks = Vec::new();
     let mut color_chunks = Vec::new();
@@ -70,9 +81,20 @@ pub(super) fn query_triplane_density_chunked<D: TriplaneDecoder>(
     decoder: &D,
     chunk_size: usize,
 ) -> CandleResult<Tensor> {
+    let planes = prepare_triplanes(scene_code)?;
+    query_triplane_density_prepared(&planes, positions, decoder, chunk_size)
+}
+
+/// `query_triplane_density_chunked` on planes that were prepared once by the caller, so
+/// a multi-chunk sweep does not re-transpose the three planes per chunk.
+pub(super) fn query_triplane_density_prepared<D: TriplaneDecoder>(
+    planes: &PreparedTriplanes,
+    positions: &Tensor,
+    decoder: &D,
+    chunk_size: usize,
+) -> CandleResult<Tensor> {
     let leading_dims = positions.dims();
     let flat = positions.reshape((positions.elem_count() / 3, 3))?;
-    let planes = prepare_triplanes(scene_code)?;
     let step = if chunk_size == 0 {
         flat.dim(0)?
     } else {
@@ -98,9 +120,20 @@ pub(super) fn query_triplane_color_chunked<D: TriplaneDecoder>(
     decoder: &D,
     chunk_size: usize,
 ) -> CandleResult<Tensor> {
+    let planes = prepare_triplanes(scene_code)?;
+    query_triplane_color_prepared(&planes, positions, decoder, chunk_size)
+}
+
+/// `query_triplane_color_chunked` on planes that were prepared once by the caller, so
+/// a multi-chunk sweep does not re-transpose the three planes per chunk.
+pub(super) fn query_triplane_color_prepared<D: TriplaneDecoder>(
+    planes: &PreparedTriplanes,
+    positions: &Tensor,
+    decoder: &D,
+    chunk_size: usize,
+) -> CandleResult<Tensor> {
     let leading_dims = positions.dims();
     let flat = positions.reshape((positions.elem_count() / 3, 3))?;
-    let planes = prepare_triplanes(scene_code)?;
     let step = if chunk_size == 0 {
         flat.dim(0)?
     } else {
@@ -120,7 +153,7 @@ pub(super) fn query_triplane_color_chunked<D: TriplaneDecoder>(
     Tensor::cat(&color_refs, 0)?.reshape(output_shape(&leading_dims[..leading_dims.len() - 1], 3))
 }
 
-fn prepare_triplanes(scene_code: &Tensor) -> CandleResult<PreparedTriplanes> {
+pub(super) fn prepare_triplanes(scene_code: &Tensor) -> CandleResult<PreparedTriplanes> {
     Ok(PreparedTriplanes {
         xy: prepare_plane(&scene_code.i(0)?)?,
         xz: prepare_plane(&scene_code.i(1)?)?,

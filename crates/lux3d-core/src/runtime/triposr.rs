@@ -28,8 +28,9 @@ use super::{
     nn_blocks::FeedForward,
     resampling::{clamp_isize, compute_aa_linear_weights, cubic_weight},
     triposr_field::{
-        TriplaneDecoder, query_triplane_chunked, query_triplane_color_chunked,
-        query_triplane_density_chunked,
+        PreparedTriplanes, TriplaneDecoder, prepare_triplanes, query_triplane_chunked,
+        query_triplane_color_chunked, query_triplane_color_prepared,
+        query_triplane_density_chunked, query_triplane_density_prepared,
     },
 };
 
@@ -238,6 +239,42 @@ impl TripoSrPipeline {
         query_triplane_chunked(scene_code, positions, &bundle.decoder, chunk_size).map_err(
             |source| Lux3dError::CanonicalWeightsValidation {
                 message: format!("TripoSR triplane query failed: {source}"),
+            },
+        )
+    }
+
+    /// Transpose the three planes once so a chunked density/color sweep can call
+    /// the `*_prepared` queries without re-copying 3 x 640 KB per chunk.
+    pub(crate) fn prepare_triplanes(&self, scene_code: &Tensor) -> Result<PreparedTriplanes> {
+        prepare_triplanes(scene_code).map_err(|source| Lux3dError::CanonicalWeightsValidation {
+            message: format!("TripoSR triplane preparation failed: {source}"),
+        })
+    }
+
+    pub(crate) fn query_triplane_density_prepared(
+        &self,
+        planes: &PreparedTriplanes,
+        positions: &Tensor,
+        chunk_size: usize,
+    ) -> Result<Tensor> {
+        let bundle = self.bundle_for(positions.device())?;
+        query_triplane_density_prepared(planes, positions, &bundle.decoder, chunk_size).map_err(
+            |source| Lux3dError::CanonicalWeightsValidation {
+                message: format!("TripoSR density-only query failed: {source}"),
+            },
+        )
+    }
+
+    pub(crate) fn query_triplane_color_prepared(
+        &self,
+        planes: &PreparedTriplanes,
+        positions: &Tensor,
+        chunk_size: usize,
+    ) -> Result<Tensor> {
+        let bundle = self.bundle_for(positions.device())?;
+        query_triplane_color_prepared(planes, positions, &bundle.decoder, chunk_size).map_err(
+            |source| Lux3dError::CanonicalWeightsValidation {
+                message: format!("TripoSR color-only query failed: {source}"),
             },
         )
     }
