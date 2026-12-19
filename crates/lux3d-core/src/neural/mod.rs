@@ -13,5 +13,6 @@ pub use trellis2::{
     Trellis2NeuralFacts, Trellis2NeuralStage, trellis2_cond_token_count, trellis2_dino_config,
 };
 pub use triposg::TripoSgNeuralStage;
+pub(crate) use triposr::TripoDensitySlabCpu;
 pub use triposr::{TripoDensityGridCpu, TripoNeuralStage, TripoSceneCodes};
 pub use vggt::{VggtNeuralStage, VggtTensorOutput};

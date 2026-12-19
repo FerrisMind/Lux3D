@@ -14,7 +14,7 @@ use crate::{
     contracts::SpatialSize,
     error::Lux3dError,
     export::{MeshFormat, TripoExportStage},
-    geometry::TripoGeometryStage,
+    geometry::{TripoDensityMesher, TripoGeometryStage},
     load_canonical_weights,
     neural::TripoNeuralStage,
     preprocess::TripoPreprocessStage,
@@ -33,6 +33,9 @@ use super::{
         query_triplane_density_chunked, query_triplane_density_prepared,
     },
 };
+
+/// Target host memory for one streamed TripoSR density slab.
+const SLAB_TARGET_BYTES: usize = 128 * 1024 * 1024;
 
 #[derive(Debug)]
 struct TripoSrModelBundle {
@@ -324,14 +327,29 @@ impl TripoSrPipeline {
                 "TripoSR marching-cubes resolution must be at least 2",
             ));
         }
-        let density_grid = self.neural.build_density_grid_cpu(
-            self,
-            scene_codes,
-            resolution,
-            threshold,
-            chunk_size,
-        )?;
-        let mesh_cpu = self.geometry.assemble_cpu_owned(density_grid)?;
+        let n = resolution as usize;
+        let plane_bytes = n * n * std::mem::size_of::<f32>();
+        let max_cubes = (SLAB_TARGET_BYTES / plane_bytes).max(1).min(n - 1);
+        let mut mesher = TripoDensityMesher::new(resolution, threshold)?;
+        let mut boundary_plane: Option<Vec<f32>> = None;
+        let mut z_start = 0usize;
+        while z_start < n - 1 {
+            let cube_layers = max_cubes.min(n - 1 - z_start);
+            let slab = self.neural.build_density_slab_cpu(
+                self,
+                scene_codes,
+                resolution,
+                threshold,
+                chunk_size,
+                z_start,
+                cube_layers,
+                boundary_plane.as_deref(),
+            )?;
+            mesher.push_slab(&slab)?;
+            boundary_plane = Some(slab.last_plane_owned());
+            z_start += cube_layers;
+        }
+        let mesh_cpu = mesher.finish();
         let vertex_colors = self.neural.sample_vertex_colors_cpu(
             self,
             scene_codes,

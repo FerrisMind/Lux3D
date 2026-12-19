@@ -1,4 +1,5 @@
 mod dual_grid;
+mod marching_cubes_tables;
 mod mesh_bvh;
 mod mesh_ops;
 pub mod normal_cones;
@@ -29,6 +30,7 @@ pub use pi3::{Pi3GeometryStage, Pi3PointCloudCpu};
 pub use remesh_dc::{narrow_band_grid_scale, remesh_narrow_band_dc, RemeshDcMesh, RemeshDcOptions};
 pub use trellis2::{Trellis2GeometryStage, Trellis2MeshBuffers};
 pub use triposg::{TripoSgGeometryStage, TripoSgMeshCpu};
+pub(crate) use triposr::TripoDensityMesher;
 pub use triposr::{TripoGeometryStage, TripoMeshCpu};
 pub use uv_atlas::{
     area_weighted_vertex_normals, uv_unwrap, welded_vertex_normals, UvAtlas,
