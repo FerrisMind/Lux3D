@@ -19,9 +19,9 @@ categories = ["command-line-utilities", "graphics", "science"]
 
 [workspace.dependencies]
 anyhow = "1.0.100"
-candle-core = { git = "https://github.com/FerrisMind/candle", rev = "1c612952af5ad6a8fdbb342bfee8787cc1498e46" }
-candle-nn = { git = "https://github.com/FerrisMind/candle", rev = "1c612952af5ad6a8fdbb342bfee8787cc1498e46" }
-candle-transformers = { git = "https://github.com/FerrisMind/candle", rev = "1c612952af5ad6a8fdbb342bfee8787cc1498e46" }
+candle-core = { git = "https://github.com/FerrisMind/candle", rev = "b57947ac852c14e7b9ce96ac93cb86d3bea13c6b" }
+candle-nn = { git = "https://github.com/FerrisMind/candle", rev = "b57947ac852c14e7b9ce96ac93cb86d3bea13c6b" }
+candle-transformers = { git = "https://github.com/FerrisMind/candle", rev = "b57947ac852c14e7b9ce96ac93cb86d3bea13c6b" }
 clap = { version = "4.5.54", features = ["derive", "wrap_help"] }
 dirs = "6.0.0"
 fs2 = "0.4.3"
