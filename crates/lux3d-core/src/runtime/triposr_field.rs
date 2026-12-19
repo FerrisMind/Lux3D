@@ -178,6 +178,37 @@ fn sample_triplane_concat_prepared(
     planes: &PreparedTriplanes,
     positions: &Tensor,
 ) -> CandleResult<Tensor> {
+    #[cfg(feature = "vulkan")]
+    {
+        if matches!(positions.device(), candle_core::Device::Vulkan(_))
+            && positions.dtype() == DType::F32
+            && planes.xy.flat.dtype() == DType::F32
+            && planes.xz.flat.dtype() == DType::F32
+            && planes.yz.flat.dtype() == DType::F32
+            && planes.xy.channels == planes.xz.channels
+            && planes.xy.channels == planes.yz.channels
+            && planes.xy.height == planes.xz.height
+            && planes.xy.height == planes.yz.height
+            && planes.xy.width == planes.xz.width
+            && planes.xy.width == planes.yz.width
+            && positions.layout().is_contiguous()
+            && planes.xy.flat.layout().is_contiguous()
+            && planes.xz.flat.layout().is_contiguous()
+            && planes.yz.flat.layout().is_contiguous()
+        {
+            let out = candle_core::triplane_sample(
+                &planes.xy.flat,
+                &planes.xz.flat,
+                &planes.yz.flat,
+                positions,
+                planes.xy.channels,
+                planes.xy.height,
+                planes.xy.width,
+                1.0 / 0.87,
+            )?;
+            return Ok(out);
+        }
+    }
     let scaled = positions.affine(1.0 / 0.87f64, 0.0)?;
     let xy = Tensor::cat(
         &[
