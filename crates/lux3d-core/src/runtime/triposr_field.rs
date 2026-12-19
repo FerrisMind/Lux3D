@@ -258,28 +258,17 @@ fn sample_plane_prepared(plane: &PreparedPlane, coords: &Tensor) -> CandleResult
     let x1 = x1_raw.clamp(0.0, (width - 1) as f64)?;
     let y1 = y1_raw.clamp(0.0, (height - 1) as f64)?;
 
-    let wx = x.broadcast_sub(&x0_raw)?;
-    let wy = y.broadcast_sub(&y0_raw)?;
-    let one = Tensor::ones(wx.shape(), DType::F32, wx.device())?;
-    let wx0 = one.broadcast_sub(&wx)?;
-    let wy0 = one.broadcast_sub(&wy)?;
+    let wx = x.sub(&x0_raw)?;
+    let wy = y.sub(&y0_raw)?;
+    let wx0 = wx.affine(-1.0, 1.0)?;
+    let wy0 = wy.affine(-1.0, 1.0)?;
 
-    let idx00 = y0
-        .affine(width as f64, 0.0)?
-        .broadcast_add(&x0)?
-        .to_dtype(DType::U32)?;
-    let idx01 = y0
-        .affine(width as f64, 0.0)?
-        .broadcast_add(&x1)?
-        .to_dtype(DType::U32)?;
-    let idx10 = y1
-        .affine(width as f64, 0.0)?
-        .broadcast_add(&x0)?
-        .to_dtype(DType::U32)?;
-    let idx11 = y1
-        .affine(width as f64, 0.0)?
-        .broadcast_add(&x1)?
-        .to_dtype(DType::U32)?;
+    let y0_w = y0.affine(width as f64, 0.0)?;
+    let y1_w = y1.affine(width as f64, 0.0)?;
+    let idx00 = y0_w.add(&x0)?.to_dtype(DType::U32)?;
+    let idx01 = y0_w.add(&x1)?.to_dtype(DType::U32)?;
+    let idx10 = y1_w.add(&x0)?.to_dtype(DType::U32)?;
+    let idx11 = y1_w.add(&x1)?.to_dtype(DType::U32)?;
 
     let p = coords.dim(0)?;
 
@@ -288,51 +277,234 @@ fn sample_plane_prepared(plane: &PreparedPlane, coords: &Tensor) -> CandleResult
     let v10 = plane.flat.embedding(&idx10.contiguous()?)?;
     let v11 = plane.flat.embedding(&idx11.contiguous()?)?;
 
-    let w00 = wx0.broadcast_mul(&wy0)?;
-    let w01 = wx.broadcast_mul(&wy0)?;
-    let w10 = wx0.broadcast_mul(&wy)?;
-    let w11 = wx.broadcast_mul(&wy)?;
+    // `x0_raw`/`y0_raw` are integral, so `|raw - clamped|` is 0 in range and
+    // >= 1 out of range; clamping it to [0, 1] and negating gives the 0/1
+    // validity mask without scalar comparisons. Folding the masks into the
+    // bilinear weights removes the per-corner broadcast mask multiplies.
+    let valid_x0 = coord_valid_mask(&x0_raw, &x0)?;
+    let valid_x1 = coord_valid_mask(&x1_raw, &x1)?;
+    let valid_y0 = coord_valid_mask(&y0_raw, &y0)?;
+    let valid_y1 = coord_valid_mask(&y1_raw, &y1)?;
 
-    let valid_x0 = x0_raw
-        .ge(0.0)?
-        .to_dtype(DType::F32)?
-        .broadcast_mul(&x0_raw.le((width - 1) as f64)?.to_dtype(DType::F32)?)?;
-    let valid_x1 = x1_raw
-        .ge(0.0)?
-        .to_dtype(DType::F32)?
-        .broadcast_mul(&x1_raw.le((width - 1) as f64)?.to_dtype(DType::F32)?)?;
-    let valid_y0 = y0_raw
-        .ge(0.0)?
-        .to_dtype(DType::F32)?
-        .broadcast_mul(&y0_raw.le((height - 1) as f64)?.to_dtype(DType::F32)?)?;
-    let valid_y1 = y1_raw
-        .ge(0.0)?
-        .to_dtype(DType::F32)?
-        .broadcast_mul(&y1_raw.le((height - 1) as f64)?.to_dtype(DType::F32)?)?;
+    let wx0 = wx0.mul(&valid_x0)?;
+    let wx1 = wx.mul(&valid_x1)?;
+    let wy0 = wy0.mul(&valid_y0)?;
+    let wy1 = wy.mul(&valid_y1)?;
 
-    let m00 = valid_x0.broadcast_mul(&valid_y0)?;
-    let m01 = valid_x1.broadcast_mul(&valid_y0)?;
-    let m10 = valid_x0.broadcast_mul(&valid_y1)?;
-    let m11 = valid_x1.broadcast_mul(&valid_y1)?;
+    let w00 = wx0.mul(&wy0)?;
+    let w01 = wx1.mul(&wy0)?;
+    let w10 = wx0.mul(&wy1)?;
+    let w11 = wx1.mul(&wy1)?;
 
     let w00 = w00.unsqueeze(1)?.broadcast_as((p, channels))?;
     let w01 = w01.unsqueeze(1)?.broadcast_as((p, channels))?;
     let w10 = w10.unsqueeze(1)?.broadcast_as((p, channels))?;
     let w11 = w11.unsqueeze(1)?.broadcast_as((p, channels))?;
-    let m00 = m00.unsqueeze(1)?.broadcast_as((p, channels))?;
-    let m01 = m01.unsqueeze(1)?.broadcast_as((p, channels))?;
-    let m10 = m10.unsqueeze(1)?.broadcast_as((p, channels))?;
-    let m11 = m11.unsqueeze(1)?.broadcast_as((p, channels))?;
 
     v00.broadcast_mul(&w00)?
-        .broadcast_mul(&m00)?
-        .broadcast_add(&v01.broadcast_mul(&w01)?.broadcast_mul(&m01)?)?
-        .broadcast_add(&v10.broadcast_mul(&w10)?.broadcast_mul(&m10)?)?
-        .broadcast_add(&v11.broadcast_mul(&w11)?.broadcast_mul(&m11)?)
+        .broadcast_add(&v01.broadcast_mul(&w01)?)?
+        .broadcast_add(&v10.broadcast_mul(&w10)?)?
+        .broadcast_add(&v11.broadcast_mul(&w11)?)
+}
+
+fn coord_valid_mask(raw: &Tensor, clamped: &Tensor) -> CandleResult<Tensor> {
+    raw.sub(clamped)?
+        .abs()?
+        .clamp(0.0, 1.0)?
+        .affine(-1.0, 1.0)
 }
 
 fn output_shape(prefix: &[usize], last_dim: usize) -> Vec<usize> {
     let mut shape = prefix.to_vec();
     shape.push(last_dim);
     shape
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use candle_core::Device;
+
+    fn sample_plane_prepared_reference(
+        plane: &PreparedPlane,
+        coords: &Tensor,
+    ) -> CandleResult<Tensor> {
+        let channels = plane.channels;
+        let height = plane.height;
+        let width = plane.width;
+        let x = coords
+            .i((.., 0))?
+            .affine(width as f64 / 2.0, (width as f64 - 1.0) / 2.0)?;
+        let y = coords
+            .i((.., 1))?
+            .affine(height as f64 / 2.0, (height as f64 - 1.0) / 2.0)?;
+
+        let x0_raw = x.floor()?;
+        let y0_raw = y.floor()?;
+        let x1_raw = x0_raw.affine(1.0, 1.0)?;
+        let y1_raw = y0_raw.affine(1.0, 1.0)?;
+
+        let x0 = x0_raw.clamp(0.0, (width - 1) as f64)?;
+        let y0 = y0_raw.clamp(0.0, (height - 1) as f64)?;
+        let x1 = x1_raw.clamp(0.0, (width - 1) as f64)?;
+        let y1 = y1_raw.clamp(0.0, (height - 1) as f64)?;
+
+        let wx = x.broadcast_sub(&x0_raw)?;
+        let wy = y.broadcast_sub(&y0_raw)?;
+        let one = Tensor::ones(wx.shape(), DType::F32, wx.device())?;
+        let wx0 = one.broadcast_sub(&wx)?;
+        let wy0 = one.broadcast_sub(&wy)?;
+
+        let idx00 = y0
+            .affine(width as f64, 0.0)?
+            .broadcast_add(&x0)?
+            .to_dtype(DType::U32)?;
+        let idx01 = y0
+            .affine(width as f64, 0.0)?
+            .broadcast_add(&x1)?
+            .to_dtype(DType::U32)?;
+        let idx10 = y1
+            .affine(width as f64, 0.0)?
+            .broadcast_add(&x0)?
+            .to_dtype(DType::U32)?;
+        let idx11 = y1
+            .affine(width as f64, 0.0)?
+            .broadcast_add(&x1)?
+            .to_dtype(DType::U32)?;
+
+        let p = coords.dim(0)?;
+
+        let v00 = plane.flat.embedding(&idx00.contiguous()?)?;
+        let v01 = plane.flat.embedding(&idx01.contiguous()?)?;
+        let v10 = plane.flat.embedding(&idx10.contiguous()?)?;
+        let v11 = plane.flat.embedding(&idx11.contiguous()?)?;
+
+        let w00 = wx0.broadcast_mul(&wy0)?;
+        let w01 = wx.broadcast_mul(&wy0)?;
+        let w10 = wx0.broadcast_mul(&wy)?;
+        let w11 = wx.broadcast_mul(&wy)?;
+
+        let valid_x0 = x0_raw
+            .ge(0.0)?
+            .to_dtype(DType::F32)?
+            .broadcast_mul(&x0_raw.le((width - 1) as f64)?.to_dtype(DType::F32)?)?;
+        let valid_x1 = x1_raw
+            .ge(0.0)?
+            .to_dtype(DType::F32)?
+            .broadcast_mul(&x1_raw.le((width - 1) as f64)?.to_dtype(DType::F32)?)?;
+        let valid_y0 = y0_raw
+            .ge(0.0)?
+            .to_dtype(DType::F32)?
+            .broadcast_mul(&y0_raw.le((height - 1) as f64)?.to_dtype(DType::F32)?)?;
+        let valid_y1 = y1_raw
+            .ge(0.0)?
+            .to_dtype(DType::F32)?
+            .broadcast_mul(&y1_raw.le((height - 1) as f64)?.to_dtype(DType::F32)?)?;
+
+        let m00 = valid_x0.broadcast_mul(&valid_y0)?;
+        let m01 = valid_x1.broadcast_mul(&valid_y0)?;
+        let m10 = valid_x0.broadcast_mul(&valid_y1)?;
+        let m11 = valid_x1.broadcast_mul(&valid_y1)?;
+
+        let w00 = w00.unsqueeze(1)?.broadcast_as((p, channels))?;
+        let w01 = w01.unsqueeze(1)?.broadcast_as((p, channels))?;
+        let w10 = w10.unsqueeze(1)?.broadcast_as((p, channels))?;
+        let w11 = w11.unsqueeze(1)?.broadcast_as((p, channels))?;
+        let m00 = m00.unsqueeze(1)?.broadcast_as((p, channels))?;
+        let m01 = m01.unsqueeze(1)?.broadcast_as((p, channels))?;
+        let m10 = m10.unsqueeze(1)?.broadcast_as((p, channels))?;
+        let m11 = m11.unsqueeze(1)?.broadcast_as((p, channels))?;
+
+        v00.broadcast_mul(&w00)?
+            .broadcast_mul(&m00)?
+            .broadcast_add(&v01.broadcast_mul(&w01)?.broadcast_mul(&m01)?)?
+            .broadcast_add(&v10.broadcast_mul(&w10)?.broadcast_mul(&m10)?)?
+            .broadcast_add(&v11.broadcast_mul(&w11)?.broadcast_mul(&m11)?)
+    }
+
+    #[test]
+    fn sample_plane_prepared_matches_reference_bit_exact() -> CandleResult<()> {
+        let device = Device::Cpu;
+        let channels = 5;
+        let height = 7;
+        let width = 9;
+        let mut state = 0x1234_5678u32;
+        let mut next_f32 = || {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 8) as f32 / 16_777_216.0
+        };
+        let plane_data = (0..channels * height * width)
+            .map(|_| next_f32() * 4.0 - 2.0)
+            .collect::<Vec<f32>>();
+        let plane = PreparedPlane {
+            flat: Tensor::from_slice(&plane_data, (height * width, channels), &device)?,
+            channels,
+            height,
+            width,
+        };
+
+        // Random in-range/out-of-range coordinates plus exact edge values,
+        // subnormals, huge finite values, and non-finite coordinates.
+        let mut coords = vec![
+            -1.0f32,
+            -1.0,
+            1.0,
+            1.0,
+            -0.0,
+            0.0,
+            0.0,
+            -0.0,
+            0.999_999_9,
+            -0.999_999_9,
+            1.000_000_1,
+            -1.000_000_1,
+            0.87,
+            -0.87,
+            0.5,
+            -0.5,
+            f32::MIN_POSITIVE,
+            -f32::MIN_POSITIVE,
+            1e-40,
+            -1e-40,
+            1e30,
+            -1e30,
+            f32::NAN,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NEG_INFINITY,
+            f32::INFINITY,
+        ];
+        for _ in 0..4096 {
+            coords.push(next_f32() * 2.6 - 1.3);
+        }
+        let non_finite_pairs = coords
+            .chunks_exact(2)
+            .map(|pair| pair.iter().any(|v| !v.is_finite()))
+            .collect::<Vec<bool>>();
+        let coords = Tensor::from_slice(&coords, (coords.len() / 2, 2), &device)?;
+
+        let expected = sample_plane_prepared_reference(&plane, &coords)?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+        let actual = sample_plane_prepared(&plane, &coords)?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+        assert_eq!(expected.len(), actual.len());
+        for (index, (lhs, rhs)) in expected.iter().zip(actual.iter()).enumerate() {
+            if non_finite_pairs[index / channels] {
+                assert!(
+                    lhs.is_nan() && rhs.is_nan(),
+                    "expected NaN at element {index}: {lhs} vs {rhs}"
+                );
+            } else {
+                assert_eq!(
+                    lhs.to_bits(),
+                    rhs.to_bits(),
+                    "mismatch at element {index}: {lhs} vs {rhs}"
+                );
+            }
+        }
+        Ok(())
+    }
 }
