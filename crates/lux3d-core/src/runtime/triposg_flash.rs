@@ -160,11 +160,11 @@ pub fn flash_sdf_grid(
 /// Dense first level: `(r + 1)^3` NumPy-float32 linspace points, z-fastest.
 ///
 /// Chunk outputs stay on the device and are downloaded with ONE blocking D2H
-/// (`to_vec1`) per level instead of one per chunk (each download is a WDDM
-/// submission flush). Chunks cover the points in ascending linear order, so
-/// concatenating them in collection order reproduces the per-chunk `extend`
-/// exactly. The pending buffer flushes past `MAX_PENDING_DEVICE_BYTES` to stay
-/// memory-safe on adversarial resolutions.
+/// (`to_vec1`) per level (instead of one per chunk) in the common case — each
+/// download is a WDDM submission flush. Chunks cover the points in ascending
+/// linear order, so appending the downloaded batches in order reproduces the
+/// per-chunk `extend` exactly. The pending buffer flushes to the host past
+/// `MAX_PENDING_DEVICE_BYTES` to stay memory-safe on adversarial resolutions.
 fn dense_flash_level(
     decoder: &TripoSgVaeDecoder,
     k_heads: &Tensor,
@@ -183,6 +183,7 @@ fn dense_flash_level(
     ];
     let mut pending: Vec<Tensor> = Vec::new();
     let mut pending_values = 0usize;
+    let mut values = Vec::with_capacity(dims * dims * dims);
     let mut points = Vec::new();
     let step = chunk.max(1);
     let pending_cap = MAX_PENDING_DEVICE_BYTES;
@@ -198,7 +199,8 @@ fn dense_flash_level(
                     )?);
                     pending_values += step;
                     if pending_values * std::mem::size_of::<f32>() > pending_cap {
-                        pending = vec![cat_level_chunks(&pending)?];
+                        values.extend(cat_level_chunks(&pending)?.to_vec1::<f32>()?);
+                        pending.clear();
                         pending_values = 0;
                     }
                     points.clear();
@@ -211,7 +213,9 @@ fn dense_flash_level(
             decoder, k_heads, k_t, v_heads, &points, device, chunk,
         )?);
     }
-    let values = cat_level_chunks(&pending)?.to_vec1::<f32>()?;
+    if !pending.is_empty() {
+        values.extend(cat_level_chunks(&pending)?.to_vec1::<f32>()?);
+    }
     Ok(TripoSgFlashGrid {
         depth: resolution.trailing_zeros(),
         dims,
