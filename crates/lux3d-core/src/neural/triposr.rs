@@ -6,6 +6,12 @@ use crate::{
     contracts::{ModelFamily, NeuralStage, TensorContract, TripoPreparedImage, TripoSceneCode},
 };
 
+/// Device-side ceiling for accumulated (not yet downloaded) chunk results in
+/// the CPU gather helpers. A 256 MiB pending buffer + its `Tensor::cat` result
+/// peak at ~512 MiB, far below an 8 GiB device budget, while still collapsing
+/// thousands of per-chunk blocking D2H flushes into handfuls per grid.
+const MAX_PENDING_DEVICE_BYTES: usize = 256 * 1024 * 1024;
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct TripoDensityGridCpu {
     pub resolution: u32,
@@ -82,7 +88,9 @@ impl TripoNeuralStage {
         let total_positions = (resolution as usize).pow(3);
         let step = chunk_size.max(1);
         let planes = pipeline.prepare_triplanes(&scene_code)?;
-        let mut density_chunks = Vec::new();
+        let mut density_values = Vec::with_capacity(total_positions);
+        let mut density_chunks: Vec<Tensor> = Vec::new();
+        let mut pending_values = 0usize;
         let mut query_positions = Vec::with_capacity(step * 3);
         let mut start = 0usize;
         while start < total_positions {
@@ -100,27 +108,37 @@ impl TripoNeuralStage {
                         message: format!("failed to materialize TripoSR query chunk: {source}"),
                     }
                 })?;
-            // Keep each chunk on the device. A per-chunk `to_vec1` forces a
-            // blocking fence wait per chunk (69 for a 128^3 grid), which
-            // serializes the GPU against the host during the whole field
-            // sweep and cost ~40% of the TripoSR mesh stage on Vulkan. The
-            // full grid is only 4 bytes per cell, so cat once and download
-            // once.
+            // Keep chunk results on the device and download with ONE blocking
+            // D2H (`to_vec1`) per 256 MiB batch instead of one per chunk — each
+            // per-chunk `to_vec1` forces a blocking fence wait (69 for a 128^3
+            // grid), which serializes the GPU against the host during the whole
+            // field sweep and cost ~40% of the TripoSR mesh stage on Vulkan.
+            // Chunks are produced in ascending linear order, so appending the
+            // downloaded batches reproduces the per-chunk `extend` exactly. The
+            // pending buffer is flushed past `MAX_PENDING_DEVICE_BYTES` so a
+            // 1024^3 grid (4 GiB of F32) never holds the full result on-device.
             density_chunks.push(pipeline.query_triplane_density_prepared(
                 &planes,
                 &query_chunk,
                 len,
             )?);
+            pending_values += len;
+            if pending_values * std::mem::size_of::<f32>() > MAX_PENDING_DEVICE_BYTES {
+                flush_triplane_chunks(
+                    &mut density_chunks,
+                    &mut density_values,
+                    &mut pending_values,
+                    "failed to gather TripoSR density grid on cpu",
+                )?;
+            }
             start += len;
         }
-        let density_refs = density_chunks.iter().collect::<Vec<_>>();
-        let density_values = Tensor::cat(&density_refs, 0)
-            .and_then(|tensor| tensor.to_device(&Device::Cpu))
-            .and_then(|tensor| tensor.flatten_all())
-            .and_then(|tensor| tensor.to_vec1::<f32>())
-            .map_err(|source| crate::error::Lux3dError::CanonicalWeightsValidation {
-                message: format!("failed to gather TripoSR density grid on cpu: {source}"),
-            })?;
+        flush_triplane_chunks(
+            &mut density_chunks,
+            &mut density_values,
+            &mut pending_values,
+            "failed to gather TripoSR density grid on cpu",
+        )?;
 
         Ok(TripoDensityGridCpu {
             resolution,
@@ -149,7 +167,9 @@ impl TripoNeuralStage {
         let step = chunk_size.max(1);
         let planes = pipeline.prepare_triplanes(&scene_code)?;
         let vertex_count = vertices.len() / 3;
-        let mut color_chunks = Vec::new();
+        let mut color_values = Vec::with_capacity(vertex_count * 3);
+        let mut color_chunks: Vec<Tensor> = Vec::new();
+        let mut pending_values = 0usize;
         let mut start = 0usize;
         while start < vertex_count {
             let len = (vertex_count - start).min(step);
@@ -163,30 +183,70 @@ impl TripoNeuralStage {
                         ),
                     },
                 )?;
-            // Same one-download strategy as the density grid: the color pass
-            // runs over the final mesh bounds and does not need a per-chunk
-            // blocking readback.
+            // Same bounded pending + batched download strategy as the density
+            // grid: the color pass runs over the final mesh bounds and does not
+            // need a per-chunk blocking readback, and it emits 3 f32 per vertex.
             color_chunks.push(pipeline.query_triplane_color_prepared(
                 &planes,
                 &vertex_tensor,
                 len,
             )?);
+            pending_values += len * 3;
+            if pending_values * std::mem::size_of::<f32>() > MAX_PENDING_DEVICE_BYTES {
+                flush_triplane_chunks(
+                    &mut color_chunks,
+                    &mut color_values,
+                    &mut pending_values,
+                    "failed to gather TripoSR vertex colors on cpu",
+                )?;
+            }
             start += len;
         }
-        let color_refs = color_chunks.iter().collect::<Vec<_>>();
-        let colors = Tensor::cat(&color_refs, 0)
-            .and_then(|tensor| tensor.to_device(&Device::Cpu))
-            .and_then(|tensor| tensor.flatten_all())
-            .and_then(|tensor| tensor.to_vec1::<f32>())
-            .map_err(|source| crate::error::Lux3dError::CanonicalWeightsValidation {
-                message: format!("failed to gather TripoSR vertex colors on cpu: {source}"),
-            })?;
+        flush_triplane_chunks(
+            &mut color_chunks,
+            &mut color_values,
+            &mut pending_values,
+            "failed to gather TripoSR vertex colors on cpu",
+        )?;
 
-        Ok(colors
-            .into_iter()
-            .map(|value| (value.clamp(0.0, 1.0) * 255.0).round() / 255.0)
-            .collect())
+        for value in &mut color_values {
+            *value = ((*value).clamp(0.0, 1.0) * 255.0).round() / 255.0;
+        }
+        Ok(color_values)
     }
+}
+
+/// Concatenate pending chunk results (single-input fast path avoids the copy),
+/// download them once to the host, and append to `out`. Clears the pending
+/// tensors so their device memory is released before the next batch.
+fn flush_triplane_chunks(
+    chunks: &mut Vec<Tensor>,
+    out: &mut Vec<f32>,
+    pending_values: &mut usize,
+    failure_context: &str,
+) -> Result<()> {
+    if chunks.is_empty() {
+        return Ok(());
+    }
+    let chunk_refs = chunks.iter().collect::<Vec<_>>();
+    let concatenated = if chunk_refs.len() == 1 {
+        Ok(chunk_refs[0].clone())
+    } else {
+        Tensor::cat(&chunk_refs, 0)
+    };
+    let downloaded = concatenated
+        .and_then(|tensor| tensor.to_device(&Device::Cpu))
+        .and_then(|tensor| tensor.flatten_all())
+        .and_then(|tensor| tensor.to_vec1::<f32>())
+        .map_err(
+            |source| crate::error::Lux3dError::CanonicalWeightsValidation {
+                message: format!("{failure_context}: {source}"),
+            },
+        )?;
+    out.extend(downloaded);
+    chunks.clear();
+    *pending_values = 0;
+    Ok(())
 }
 
 fn append_dense_query_grid_chunk_positions(
