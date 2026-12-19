@@ -174,20 +174,34 @@ impl TripoGeometryStage {
     }
 
     pub fn cpu_from_buffers(&self, mesh: &TripoMeshBuffers) -> Result<TripoMeshCpu> {
-        let vertices = mesh
-            .vertices
+        // Pack vertices and vertex colors into one f32 readback so the
+        // device-to-host transfer happens once instead of twice.
+        let vertices_flat = mesh.vertices.flatten_all().map_err(|_| {
+            crate::error::Lux3dError::InvalidInput("failed to flatten TripoSR vertices")
+        })?;
+        let vertex_colors_flat = mesh.vertex_colors.flatten_all().map_err(|_| {
+            crate::error::Lux3dError::InvalidInput("failed to flatten TripoSR colors")
+        })?;
+        let vertex_count = vertices_flat.elem_count();
+        let combined = Tensor::cat(&[&vertices_flat, &vertex_colors_flat], 0)
+            .map_err(|_| {
+                crate::error::Lux3dError::InvalidInput(
+                    "failed to concatenate TripoSR vertices and colors",
+                )
+            })?
             .to_device(&Device::Cpu)
             .map_err(|_| {
-                crate::error::Lux3dError::InvalidInput("failed to move TripoSR vertices to cpu")
-            })?
-            .flatten_all()
-            .map_err(|_| {
-                crate::error::Lux3dError::InvalidInput("failed to flatten TripoSR vertices")
+                crate::error::Lux3dError::InvalidInput(
+                    "failed to move TripoSR vertices and colors to cpu",
+                )
             })?
             .to_vec1::<f32>()
             .map_err(|_| {
-                crate::error::Lux3dError::InvalidInput("failed to read TripoSR vertices")
+                crate::error::Lux3dError::InvalidInput("failed to read TripoSR vertices and colors")
             })?;
+        let mut vertices = combined;
+        let vertex_colors = vertices.split_off(vertex_count);
+
         let faces = mesh
             .faces
             .to_device(&Device::Cpu)
@@ -198,18 +212,6 @@ impl TripoGeometryStage {
             .map_err(|_| crate::error::Lux3dError::InvalidInput("failed to flatten TripoSR faces"))?
             .to_vec1::<i64>()
             .map_err(|_| crate::error::Lux3dError::InvalidInput("failed to read TripoSR faces"))?;
-        let vertex_colors = mesh
-            .vertex_colors
-            .to_device(&Device::Cpu)
-            .map_err(|_| {
-                crate::error::Lux3dError::InvalidInput("failed to move TripoSR colors to cpu")
-            })?
-            .flatten_all()
-            .map_err(|_| {
-                crate::error::Lux3dError::InvalidInput("failed to flatten TripoSR colors")
-            })?
-            .to_vec1::<f32>()
-            .map_err(|_| crate::error::Lux3dError::InvalidInput("failed to read TripoSR colors"))?;
 
         Ok(TripoMeshCpu {
             resolution: 0,
