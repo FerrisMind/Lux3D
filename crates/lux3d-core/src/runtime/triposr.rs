@@ -694,8 +694,8 @@ impl VitSelfAttention {
         let q = q.contiguous()?;
         let k = k.transpose(2, 3)?.contiguous()?;
         let v = v.contiguous()?;
-        let scores = (q.matmul(&k)?.affine(scale, 0.0))?;
-        let attn = candle_nn::ops::softmax_last_dim(&scores)?;
+        let scores = q.matmul(&k)?;
+        let attn = candle_nn::ops::softmax_last_dim_scaled(&scores, scale)?;
         attn.matmul(&v)?
             .transpose(1, 2)?
             .reshape((xs.dim(0)?, xs.dim(1)?, 768))

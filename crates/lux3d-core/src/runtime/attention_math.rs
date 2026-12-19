@@ -282,9 +282,7 @@ pub(crate) fn exact_sdpa_heads(
     let q = q.to_dtype(DType::F32)?.contiguous()?;
     let k = k.to_dtype(DType::F32)?.contiguous()?;
     let v = v.to_dtype(DType::F32)?.contiguous()?;
-    let scores = q
-        .matmul(&k.transpose(2, 3)?.contiguous()?)?
-        .affine(scale as f64, 0.0)?;
-    let attn = candle_nn::ops::softmax_last_dim(&scores)?;
+    let scores = q.matmul(&k.transpose(2, 3)?.contiguous()?)?;
+    let attn = candle_nn::ops::softmax_last_dim_scaled(&scores, scale as f64)?;
     attn.matmul(&v)?.to_dtype(in_dtype)
 }
