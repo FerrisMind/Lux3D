@@ -23,6 +23,18 @@
 
 https://github.com/user-attachments/assets/0a9f766f-68d3-482a-9c94-c55d0c355808
 
+### Официальные примеры: Python F32 reference vs Lux3D q8_0
+
+Строки: Pi3 / Pi3X / VGGT. Столбцы слева направо: Python reference (RTX 3060, F32) → Lux3D (RTX 3060, Vulkan q8_0) → Lux3D (RX 570, WGPU q8_0).
+
+Кадры:
+
+![Сравнение на кадрах](.github/assets/compare_table_frames.gif)
+
+Видео:
+
+![Сравнение на видео](.github/assets/compare_table_video.gif)
+
 ## Что это?
 
 Lux3D / candle-3d — Rust 2024 workspace, который запускает модели 3D-реконструкции
