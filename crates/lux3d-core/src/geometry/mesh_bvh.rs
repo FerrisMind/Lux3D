@@ -1,7 +1,7 @@
 //! CPU triangle BVH for closest-point queries (TRELLIS.2 remesh/bake
 //! foundation).
 //!
-//! Upstream evidence (`G:/jobs/candle-based-projects/candle-3d-refs/TRELLIS.2/o-voxel`):
+//! Upstream evidence (`TRELLIS.2/o-voxel`):
 //!
 //! * `o_voxel/postprocess.py:122` builds a BVH over the cleaned
 //!   `(vertices, faces)` mesh (`bvh = cumesh.cuBVH(vertices, faces)`) right
@@ -54,8 +54,8 @@
 
 use std::cmp::Ordering;
 
-use crate::error::Lux3dError;
 use crate::Result;
+use crate::error::Lux3dError;
 
 /// Triangles per BVH leaf: median splits stop once a node holds this many
 /// (or fewer) triangles.
@@ -197,7 +197,8 @@ impl<'a> MeshBvh<'a> {
     /// input vertices; the bake path interpolates validated atlas vertices).
     pub fn closest_point(&self, point: [f32; 3]) -> ClosestPoint {
         let mut stack = Vec::with_capacity(64);
-        self.query(point, &mut stack)
+        self.query(point, None, &mut stack)
+            .expect("unlimited query yields a hit")
     }
 
     /// Batched [`Self::closest_point`]: one result per input point, in input
@@ -206,11 +207,45 @@ impl<'a> MeshBvh<'a> {
         let mut stack = Vec::with_capacity(64);
         points
             .iter()
-            .map(|&point| self.query(point, &mut stack))
+            .map(|&point| {
+                self.query(point, None, &mut stack)
+                    .expect("unlimited query yields a hit")
+            })
             .collect()
     }
 
-    fn query(&self, point: [f32; 3], stack: &mut Vec<u32>) -> ClosestPoint {
+    /// Batched closest-point query with an upper distance cutoff.
+    ///
+    /// Returns `Some(ClosestPoint)` with the exact nearest triangle when the
+    /// nearest surface point lies within `max_distance` (inclusive), and
+    /// `None` when no triangle is within that radius. Nodes whose AABB lower
+    /// bound already exceeds the cutoff are pruned without descending; this
+    /// makes narrow-band distance tests on ambient grid samples cheap.
+    ///
+    /// `max_distance` must be finite and non-negative; points must be finite.
+    pub fn closest_points_within(
+        &self,
+        points: &[[f32; 3]],
+        max_distance: f32,
+    ) -> Vec<Option<ClosestPoint>> {
+        assert!(
+            max_distance.is_finite() && max_distance >= 0.0,
+            "MeshBvh::closest_points_within requires a finite non-negative cutoff, got {max_distance}"
+        );
+        let cutoff_sq = max_distance * max_distance;
+        let mut stack = Vec::with_capacity(64);
+        points
+            .iter()
+            .map(|&point| self.query(point, Some(cutoff_sq), &mut stack))
+            .collect()
+    }
+
+    fn query(
+        &self,
+        point: [f32; 3],
+        cutoff_sq: Option<f32>,
+        stack: &mut Vec<u32>,
+    ) -> Option<ClosestPoint> {
         assert!(
             point.iter().all(|value| value.is_finite()),
             "MeshBvh::closest_point requires a finite query point, got {point:?}"
@@ -223,12 +258,18 @@ impl<'a> MeshBvh<'a> {
         let mut best_position = [0.0; 3];
         let mut best_uvw = [0.0; 3];
 
+        let prune_limit_for = |best_distance_sq: f32| -> f32 {
+            let mut limit = best_distance_sq * (1.0 + PRUNE_RELATIVE_SLACK) + PRUNE_ABSOLUTE_SLACK;
+            if let Some(cutoff_sq) = cutoff_sq {
+                limit = limit.min(cutoff_sq * (1.0 + PRUNE_RELATIVE_SLACK) + PRUNE_ABSOLUTE_SLACK);
+            }
+            limit
+        };
+
         while let Some(node_index) = stack.pop() {
             let node = self.nodes[node_index as usize];
             let node_distance_sq = aabb_distance_sq(point, node.min, node.max);
-            let prune_limit =
-                best_distance_sq * (1.0 + PRUNE_RELATIVE_SLACK) + PRUNE_ABSOLUTE_SLACK;
-            if node_distance_sq > prune_limit {
+            if node_distance_sq > prune_limit_for(best_distance_sq) {
                 continue;
             }
             if node.count > 0 {
@@ -251,18 +292,50 @@ impl<'a> MeshBvh<'a> {
                     }
                 }
             } else {
-                stack.push(node.left);
-                stack.push(node.right);
+                // Visit the nearer child first so `best_distance_sq` shrinks
+                // early and the far child gets pruned. The query result is
+                // order-independent: the distance/triangle-id tie-break still
+                // selects the exact minimum.
+                let left = node.left;
+                let right = node.right;
+                let left_node = self.nodes[left as usize];
+                let right_node = self.nodes[right as usize];
+                let left_distance_sq = aabb_distance_sq(point, left_node.min, left_node.max);
+                let right_distance_sq = aabb_distance_sq(point, right_node.min, right_node.max);
+                let limit = prune_limit_for(best_distance_sq);
+                if left_distance_sq <= right_distance_sq {
+                    if right_distance_sq <= limit {
+                        stack.push(right);
+                    }
+                    if left_distance_sq <= limit {
+                        stack.push(left);
+                    }
+                } else {
+                    if left_distance_sq <= limit {
+                        stack.push(left);
+                    }
+                    if right_distance_sq <= limit {
+                        stack.push(right);
+                    }
+                }
             }
         }
 
+        if best_tri_id == u32::MAX {
+            return None;
+        }
+        if let Some(cutoff_sq) = cutoff_sq {
+            if best_distance_sq > cutoff_sq {
+                return None;
+            }
+        }
         debug_assert_ne!(best_tri_id, u32::MAX, "a built mesh bvh has a hit");
-        ClosestPoint {
+        Some(ClosestPoint {
             tri_id: best_tri_id,
             uvw: best_uvw,
             position: best_position,
             unsigned_distance: best_distance_sq.sqrt(),
-        }
+        })
     }
 }
 

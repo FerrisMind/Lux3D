@@ -273,9 +273,16 @@ pub fn remesh_narrow_band_dc<'mesh>(
                 "remesh narrow-band dual contouring band threshold is not finite",
             ));
         }
-        // The UDF queries are independent and `bvh.closest_points` is `&self`;
-        // fan the chunks out across threads. `par_chunks` is an indexed
-        // parallel iterator, so the collected `kept` order is the serial one.
+        // A cell survives only when `|UDF - eps| < threshold`, i.e. only when
+        // its center is within `eps + threshold` of the input surface. Passing
+        // that cutoff to the BVH prunes every node whose AABB lower bound is
+        // already outside the narrow band, instead of walking the whole tree
+        // for ambient grid cells far from the surface.
+        let cutoff = eps + threshold;
+        let cutoff = if cutoff.is_finite() { cutoff } else { f32::MAX };
+        // The UDF queries are independent and `bvh.closest_points_within` is
+        // `&self`; fan the chunks out across threads. `par_chunks` is an
+        // indexed parallel iterator, so the collected `kept` order is serial.
         let kept: Vec<[i32; 3]> = coords
             .par_chunks(QUERY_CHUNK)
             .flat_map_iter(|chunk| {
@@ -283,8 +290,9 @@ pub fn remesh_narrow_band_dc<'mesh>(
                     .iter()
                     .map(|&coord| cell_center_point(coord, divisor, scale, center))
                     .collect();
-                let hits = bvh.closest_points(&points);
+                let hits = bvh.closest_points_within(&points, cutoff);
                 chunk.iter().zip(hits).filter_map(|(&coord, hit)| {
+                    let hit = hit?;
                     // `abs(unsigned_distance - eps) < 0.87 * cell_size`.
                     ((hit.unsigned_distance - eps).abs() < threshold).then_some(coord)
                 })
