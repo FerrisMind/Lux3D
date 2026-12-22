@@ -26,9 +26,14 @@
 //!   (`voxel_margin = 0.5`), `intersected = feats[3:6] > 0`,
 //!   `split_weight = softplus(feats[6])`.
 //!
-//! All compute is F32 (locked decision 3); the checkpoint stores F16 and the
-//! VarBuilder casts on access. Sparse conv and C2S come from
-//! [`super::trellis2_sparse`] (T4); nothing is duplicated here.
+//! GPU decoding follows the reference mixed-precision policy: `from_latent`
+//! and `output_layer` run in F32, LayerNorm computes in F32 internally
+//! (`LayerNorm32`), and the ConvNeXt/C2S torso (sparse convs, MLP and
+//! `to_subdiv` Linears, activations) runs in F16 on backends with native F16
+//! math ([`preferred_vae_torso_dtype`]). CPU and backends without native F16
+//! math keep the F32 torso. Large conv/MLP/norm intermediates are row-chunked
+//! to bound VRAM. Sparse conv and C2S come from [`super::trellis2_sparse`]
+//! (T4); nothing is duplicated here.
 //!
 //! The texture decoder shares the same block set with `out_channels 6`
 //! and `pred_subdiv = false`: its C2S blocks take the raw `to_subdiv` logits
@@ -39,11 +44,11 @@
 
 use candle_core::{DType, Result as CandleResult, Tensor};
 
-use super::nn_blocks::{Linear, linear};
+use super::nn_blocks::{linear, Linear};
 use super::trellis2_blocks::layer_norm_no_affine;
-use super::trellis2_mesh::{DualGridFields, DualGridMesh, flexible_dual_grid_to_mesh};
+use super::trellis2_mesh::{flexible_dual_grid_to_mesh, DualGridFields, DualGridMesh};
 use super::trellis2_sparse::{
-    SparseConv3d, SparseConvIndices, channel_to_spatial_pair, repeat_channels,
+    channel_to_spatial_pair, repeat_channels, SparseConv3d, SparseConvIndices,
 };
 use crate::weights::VarBuilder;
 
@@ -157,20 +162,77 @@ impl Trellis2ShapeVaeConfig {
     }
 }
 
+/// Preferred torso dtype for the sparse VAE decoders on `device`.
+///
+/// Official TRELLIS.2 runs the VAE torso in F16 (`use_fp16`) with F32 norms
+/// and F32 `from_latent`/`output_layer`. Match that where the backend supports
+/// native F16 dense math (CUDA, Vulkan with `shaderFloat16`, WGPU with
+/// `SHADER_F16`); keep the F32 torso on CPU and as the fallback.
+pub(crate) fn preferred_vae_torso_dtype(device: &candle_core::Device) -> DType {
+    if super::nn_blocks::device_prefers_f16_compute(device) {
+        DType::F16
+    } else {
+        DType::F32
+    }
+}
+
+/// Row-chunk element budget for VAE LayerNorm/MLP intermediates: 16M elements
+/// is 64 MiB in F32 / 32 MiB in F16 per tensor.
+const VAE_ROW_CHUNK_ELEMS: usize = 1 << 24;
+const VAE_NORM_CHUNK_ELEMS: usize = 1 << 25;
+
 /// Affine LayerNorm over the channel dim of `[N, C]` (`LayerNorm32` on sparse
 /// features, biased variance, per-channel weight/bias). Shared with the shape
 /// SLAT encoder (`super::trellis2_shape_enc`), whose blocks use the same norm.
+///
+/// The fused kernel runs in F32 internally and the result is cast back to the
+/// activation dtype, matching the reference `LayerNorm32` (weight/bias stay
+/// F32). Large 2-D activations are row-chunked.
 pub(crate) fn channel_layer_norm_affine(
     xs: &Tensor,
     weight: &Tensor,
     bias: &Tensor,
     eps: f64,
 ) -> CandleResult<Tensor> {
-    // The manual mean/sub/sqr/div chain costs five rank-2 materializations
-    // per norm (72 of them per shape decode); the fused kernel normalizes the
-    // flattened `[N, C]` rows in one dispatch and matches the reference
-    // biased-variance LayerNorm.
-    candle_nn::ops::layer_norm(xs, weight, bias, eps as f32)
+    let dtype = xs.dtype();
+    let weight_f32 = if weight.dtype() == DType::F32 {
+        weight.clone()
+    } else {
+        weight.to_dtype(DType::F32)?
+    };
+    let bias_f32 = if bias.dtype() == DType::F32 {
+        bias.clone()
+    } else {
+        bias.to_dtype(DType::F32)?
+    };
+    let norm_chunk = |x: &Tensor| -> CandleResult<Tensor> {
+        let x_f32 = if dtype == DType::F32 {
+            x.clone()
+        } else {
+            x.to_dtype(DType::F32)?
+        };
+        let x_f32 = x_f32.contiguous()?;
+        let out = candle_nn::ops::layer_norm(&x_f32, &weight_f32, &bias_f32, eps as f32)?;
+        if dtype == DType::F32 {
+            Ok(out)
+        } else {
+            out.to_dtype(dtype)
+        }
+    };
+    if xs.rank() == 2 && xs.elem_count() > VAE_NORM_CHUNK_ELEMS {
+        let (rows, cols) = xs.dims2()?;
+        let chunk_rows = (VAE_NORM_CHUNK_ELEMS / cols.max(1)).max(1);
+        let mut chunks = Vec::with_capacity(rows.div_ceil(chunk_rows));
+        let mut start = 0usize;
+        while start < rows {
+            let len = (rows - start).min(chunk_rows);
+            chunks.push(norm_chunk(&xs.narrow(0, start, len)?)?);
+            start += len;
+        }
+        let refs: Vec<&Tensor> = chunks.iter().collect();
+        return Tensor::cat(&refs, 0);
+    }
+    norm_chunk(xs)
 }
 
 /// `SparseConvNeXtBlock3d`: conv -> affine LN(eps 1e-6) -> MLP -> residual.
@@ -210,10 +272,39 @@ impl ConvNeXtBlock {
     ) -> CandleResult<Tensor> {
         let h = self.conv.forward_with_indices(feats, indices)?;
         let h = channel_layer_norm_affine(&h, &self.norm_weight, &self.norm_bias, 1e-6)?;
-        let h = self.mlp0.forward(&h)?;
-        let h = h.silu()?;
-        let h = self.mlp2.forward(&h)?;
+        let h = self.mlp_forward_rows(&h)?;
         h.add(feats)
+    }
+
+    /// MLP with the hidden `[N, 4C]` tensor processed in row chunks so its
+    /// F16/F32 intermediate and SiLU output stay bounded for the full-
+    /// resolution VAE stage (~437k x 512 hidden).
+    fn mlp_forward_rows(&self, h: &Tensor) -> CandleResult<Tensor> {
+        let (rows, _channels) = h.dims2()?;
+        let hidden = self.mlp0.out_dim();
+        let chunk_rows = if rows.saturating_mul(hidden) <= VAE_ROW_CHUNK_ELEMS {
+            rows
+        } else {
+            (VAE_ROW_CHUNK_ELEMS / hidden.max(1)).max(1)
+        };
+        if chunk_rows >= rows {
+            return self.mlp_forward_chunk(h);
+        }
+        let mut chunks = Vec::with_capacity(rows.div_ceil(chunk_rows));
+        let mut start = 0usize;
+        while start < rows {
+            let len = (rows - start).min(chunk_rows);
+            chunks.push(self.mlp_forward_chunk(&h.narrow(0, start, len)?)?);
+            start += len;
+        }
+        let refs: Vec<&Tensor> = chunks.iter().collect();
+        Tensor::cat(&refs, 0)
+    }
+
+    fn mlp_forward_chunk(&self, h: &Tensor) -> CandleResult<Tensor> {
+        let h = self.mlp0.forward(h)?;
+        let h = h.silu()?;
+        self.mlp2.forward(&h)
     }
 }
 
@@ -285,7 +376,7 @@ impl C2SResBlock {
         let h = layer_norm_no_affine(&h_c2s.feats, 1e-6)?.silu()?;
         let child_indices = SparseConvIndices::new(&h_c2s.coords, h.device())?;
         let h = self.conv2.forward_with_indices(&h, &child_indices)?; // [M, out]
-        // skip = repeat_interleave(C2S(x), out // (channels // 8)).
+                                                                      // skip = repeat_interleave(C2S(x), out // (channels // 8)).
         let repeats = self.out_channels / (self.channels / 8);
         let skip = repeat_channels(&x_c2s.feats, repeats)?;
         let out = h.add(&skip)?;
@@ -371,14 +462,34 @@ pub struct Trellis2ShapeVaeDecoder {
     config: Trellis2ShapeVaeConfig,
     from_latent: Linear,
     output_layer: Linear,
+    torso_dtype: DType,
     stages: Vec<Vec<VaeStageBlock>>,
 }
 
 impl Trellis2ShapeVaeDecoder {
     /// Load from a VarBuilder rooted at the decoder tensors (canonical
     /// package: `vb.pp("shape_dec")`). Fails if any expected tensor is
-    /// missing.
+    /// missing. Keeps the F32 torso for CPU/reference parity tests; use
+    /// [`Self::load_with_torso_dtype`] for the GPU mixed-precision path.
     pub fn load(vb: VarBuilder, config: &Trellis2ShapeVaeConfig) -> CandleResult<Self> {
+        Self::load_with_torso_dtype(vb, config, DType::F32)
+    }
+
+    /// Load with an explicit torso compute dtype (`F32` or `F16`).
+    ///
+    /// Mirrors the reference `SparseUnetVaeDecoder`: `from_latent` and
+    /// `output_layer` are always F32, norms load F32 and compute F32
+    /// internally, while the ConvNeXt/C2S blocks load their Linears in
+    /// `torso_dtype` and run their activations in that dtype (`F16` on
+    /// official GPU inference).
+    pub fn load_with_torso_dtype(
+        vb: VarBuilder,
+        config: &Trellis2ShapeVaeConfig,
+        torso_dtype: DType,
+    ) -> CandleResult<Self> {
+        if !matches!(torso_dtype, DType::F32 | DType::F16) {
+            candle_core::bail!("VAE torso dtype must be F32 or F16, got {torso_dtype:?}");
+        }
         if config.model_channels.len() != config.num_blocks.len() {
             candle_core::bail!(
                 "VAE config model_channels ({}) and num_blocks ({}) lengths differ",
@@ -386,16 +497,18 @@ impl Trellis2ShapeVaeDecoder {
                 config.num_blocks.len()
             );
         }
+        let head_vb = vb.clone().set_dtype(DType::F32);
+        let block_vb = vb.clone().set_dtype(torso_dtype);
         let profile = std::env::var_os("LUX3D_STAGE_TIME").is_some();
         let mut load_mark = std::time::Instant::now();
         let from_latent = linear(
-            vb.pp("from_latent"),
+            head_vb.pp("from_latent"),
             config.latent_channels,
             config.model_channels[0],
             true,
         )?;
         let output_layer = linear(
-            vb.pp("output_layer"),
+            head_vb.pp("output_layer"),
             *config.model_channels.last().expect("non-empty channels"),
             config.out_channels,
             true,
@@ -413,7 +526,10 @@ impl Trellis2ShapeVaeDecoder {
             let mut blocks = Vec::with_capacity(count + 1);
             for block in 0..count {
                 blocks.push(VaeStageBlock::ConvNeXt(ConvNeXtBlock::load(
-                    vb.pp("blocks").pp(stage.to_string()).pp(block.to_string()),
+                    block_vb
+                        .pp("blocks")
+                        .pp(stage.to_string())
+                        .pp(block.to_string()),
                     channels,
                     config.mlp_ratio,
                 )?));
@@ -421,7 +537,10 @@ impl Trellis2ShapeVaeDecoder {
             if config.stage_has_c2s(stage) {
                 let out_channels = config.model_channels[stage + 1];
                 blocks.push(VaeStageBlock::C2S(C2SResBlock::load(
-                    vb.pp("blocks").pp(stage.to_string()).pp(count.to_string()),
+                    block_vb
+                        .pp("blocks")
+                        .pp(stage.to_string())
+                        .pp(count.to_string()),
                     channels,
                     out_channels,
                     config.pred_subdiv,
@@ -441,6 +560,7 @@ impl Trellis2ShapeVaeDecoder {
             config: config.clone(),
             from_latent,
             output_layer,
+            torso_dtype,
             stages,
         })
     }
@@ -504,7 +624,12 @@ impl Trellis2ShapeVaeDecoder {
         let mut subdiv_logits = Vec::new();
         let mut guide_index = 0usize;
         let mut trace = Vec::new();
-        let mut h = self.from_latent.forward(latent)?;
+        let h0 = self.from_latent.forward(latent)?;
+        let mut h = if h0.dtype() == self.torso_dtype {
+            h0
+        } else {
+            h0.to_dtype(self.torso_dtype)?
+        };
         let mut coords = coords.to_vec();
         let profile = std::env::var_os("LUX3D_STAGE_TIME").is_some();
         let mut mark = std::time::Instant::now();
@@ -594,7 +719,13 @@ impl Trellis2ShapeVaeDecoder {
                 mark = std::time::Instant::now();
             }
         }
-        // Final non-affine F.layer_norm (eps 1e-5) then output_layer.
+        // Reference decoder casts back to the input dtype before the F32
+        // final non-affine F.layer_norm (eps 1e-5) and output_layer.
+        let h = if h.dtype() == latent.dtype() {
+            h
+        } else {
+            h.to_dtype(latent.dtype())?
+        };
         let normed = layer_norm_no_affine(&h, 1e-5)?;
         let feats = self.output_layer.forward(&normed)?;
         Ok(ShapeVaeDecodeOutput {
@@ -641,7 +772,12 @@ impl Trellis2ShapeVaeDecoder {
                 self.stages.len()
             );
         }
-        let mut h = self.from_latent.forward(latent)?;
+        let h0 = self.from_latent.forward(latent)?;
+        let mut h = if h0.dtype() == self.torso_dtype {
+            h0
+        } else {
+            h0.to_dtype(self.torso_dtype)?
+        };
         let mut coords = coords.to_vec();
         for (stage, blocks) in self.stages.iter().enumerate() {
             if stage == upsample_times {

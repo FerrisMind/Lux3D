@@ -338,8 +338,10 @@ impl SparseConv3d {
         self.out_channels
     }
 
-    /// `coords: [N]`, `feats: [N, Cin]` -> `[N, Cout]` F32. 27 gather + GEMM
-    /// pairs accumulated in F32; missing neighbors contribute zero.
+    /// `coords: [N]`, `feats: [N, Cin]` -> `[N, Cout]` in the input feature
+    /// dtype. 27 gather + GEMM pairs accumulated in F32; missing neighbors
+    /// contribute zero. Large outputs are processed in row chunks so the F32
+    /// accumulator and per-offset products stay bounded in VRAM.
     pub fn forward(&self, coords: &[[i32; 3]], feats: &Tensor) -> CandleResult<Tensor> {
         let indices = SparseConvIndices::new(coords, feats.device())?;
         self.forward_with_indices(feats, &indices)
@@ -366,11 +368,12 @@ impl SparseConv3d {
             device.synchronize()?;
         }
         let mark = std::time::Instant::now();
+        let out_dtype = feats.dtype();
         if rows == 0 {
-            return Tensor::zeros((0, self.out_channels), DType::F32, device);
+            return Tensor::zeros((0, self.out_channels), out_dtype, device);
         }
         let kernel_dtype = self.kernels[0].dtype();
-        let feats_in = if feats.dtype() == kernel_dtype {
+        let feats_in = if out_dtype == kernel_dtype {
             feats.clone()
         } else {
             feats.to_dtype(kernel_dtype)?
@@ -390,44 +393,87 @@ impl SparseConv3d {
         } else {
             None
         };
-        // Gather + GEMM per offset, accumulated with plain adds. Scatter add
-        // would issue `27 * N * Cout` atomics (17.5 s for the 2M-row stage on
-        // CUDA); these gathers stream at memory bandwidth.
-        let mut acc: Option<Tensor> = None;
-        for (k, source) in indices.offsets.iter().enumerate() {
-            let input = match source {
-                OffsetSource::Empty => continue,
-                OffsetSource::Identity => feats_in.narrow(0, 0, rows)?,
-                OffsetSource::Dense(src) => padded
-                    .as_ref()
-                    .expect("dense gather with missing sentinel row")
-                    .index_select(src, 0)?,
-            };
-            let product = input.matmul(&self.kernels[k])?;
-            let product = if product.dtype() == DType::F32 {
-                product
-            } else {
-                product.to_dtype(DType::F32)?
-            };
-            acc = Some(match acc {
-                None => product,
-                Some(total) => total.add(&product)?,
-            });
-        }
-        let mut out = match acc {
-            Some(out) => out,
-            None => Tensor::zeros((rows, self.out_channels), DType::F32, device)?,
+        // Gather + GEMM per offset, accumulated in F32. Scatter add would
+        // issue `27 * N * Cout` atomics (17.5 s for the 2M-row stage on
+        // CUDA); these gathers stream at memory bandwidth. Chunking rows
+        // keeps each chunk's F32 accumulator/product bounded (16M elements =
+        // 64 MiB in F32) while preserving the reference accumulation order.
+        const CHUNK_ELEMS: usize = 1 << 24;
+        let chunk_rows = if rows.saturating_mul(self.out_channels) <= CHUNK_ELEMS {
+            rows
+        } else {
+            (CHUNK_ELEMS / self.out_channels.max(1)).max(1)
         };
-        if let Some(bias) = &self.bias {
-            out = out.broadcast_add(bias)?;
+        let mut chunks: Vec<Tensor> = Vec::with_capacity(rows.div_ceil(chunk_rows));
+        let mut start = 0usize;
+        while start < rows {
+            let len = (rows - start).min(chunk_rows);
+            let mut acc: Option<Tensor> = None;
+            for (k, source) in indices.offsets.iter().enumerate() {
+                let input = match source {
+                    OffsetSource::Empty => continue,
+                    OffsetSource::Identity => {
+                        let rows_chunk = feats_in.narrow(0, start, len)?;
+                        if start == 0 && len == rows {
+                            rows_chunk
+                        } else {
+                            rows_chunk.contiguous()?
+                        }
+                    }
+                    OffsetSource::Dense(src) => {
+                        let chunk_src = if start == 0 && len == rows {
+                            src.clone()
+                        } else {
+                            src.narrow(0, start, len)?.contiguous()?
+                        };
+                        padded
+                            .as_ref()
+                            .expect("dense gather with missing sentinel row")
+                            .index_select(&chunk_src, 0)?
+                    }
+                };
+                let product = input.matmul(&self.kernels[k])?;
+                drop(input);
+                let product = if product.dtype() == DType::F32 {
+                    product
+                } else {
+                    product.to_dtype(DType::F32)?
+                };
+                acc = Some(match acc {
+                    None => product,
+                    Some(total) => total.add(&product)?,
+                });
+            }
+            let mut out_chunk = match acc {
+                Some(out) => out,
+                None => Tensor::zeros((len, self.out_channels), DType::F32, device)?,
+            };
+            if let Some(bias) = &self.bias {
+                out_chunk = out_chunk.broadcast_add(bias)?;
+            }
+            let out_chunk = if out_dtype == DType::F32 {
+                out_chunk
+            } else {
+                out_chunk.to_dtype(out_dtype)?
+            };
+            chunks.push(out_chunk);
+            start += len;
         }
         drop(padded);
+        drop(feats_in);
+        let out = if chunks.len() == 1 {
+            chunks.pop().expect("one chunk")
+        } else {
+            let refs: Vec<&Tensor> = chunks.iter().collect();
+            Tensor::cat(&refs, 0)?
+        };
         if profile {
             device.synchronize()?;
             eprintln!(
-                "sparse conv [{rows}, {channels}] -> {}: {:.3}s",
+                "sparse conv [{rows}, {channels}] -> {}: {:.3}s ({} chunks)",
                 self.out_channels,
-                mark.elapsed().as_secs_f64()
+                mark.elapsed().as_secs_f64(),
+                rows.div_ceil(chunk_rows.max(1))
             );
         }
         Ok(out)

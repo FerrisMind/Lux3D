@@ -46,14 +46,15 @@
 //!   SparseLinear(1024, 2 * 32); `mean, logvar = chunk(2, dim=-1)`. With
 //!   `sample_posterior = false` the returned latent is the mean.
 //!
-//! Dtype: all compute is F32 (locked decision 3, matching
-//! [`super::trellis2_vae`]). The checkpoint stores F16 and the VarBuilder
-//! casts on access. Upstream `use_fp16 = true` casts the block torso to F16
-//! (`h.type(fp16)` in / `h.type(x.dtype)` out, final norm + `to_latent` in
-//! the input dtype); with F32 everywhere the casts are trivially preserved
-//! and the measured F16-vs-F32 reference delta on the mean latent is ~1.3e-2
-//! max (fixture manifest), which is why the golden comparison runs the F32
-//! reference.
+//! Dtype: the encoder keeps the locked F32 compute path (the decoder in
+//! [`super::trellis2_vae`] now mirrors upstream mixed precision on native-F16
+//! GPUs, while this encoder remains F32 for the golden manifest). The
+//! checkpoint stores F16 and the VarBuilder casts on access. Upstream
+//! `use_fp16 = true` casts the block torso to F16 (`h.type(fp16)` in /
+//! `h.type(x.dtype)` out, final norm + `to_latent` in the input dtype); with
+//! F32 everywhere the casts are trivially preserved and the measured
+//! F16-vs-F32 reference delta on the mean latent is ~1.3e-2 max (fixture
+//! manifest), which is why the golden comparison runs the F32 reference.
 //!
 //! Sparse conv and S2C come from [`super::trellis2_sparse`]; the ConvNeXt
 //! block and the affine channel LayerNorm are shared with

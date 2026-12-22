@@ -1970,11 +1970,15 @@ impl Trellis2Pipeline {
     fn acquire_shape_vae(&self, device: &Device) -> Result<Arc<Trellis2ShapeVaeDecoder>> {
         self.acquire_stage_model("shape_dec", "shape_dec", device, || {
             let vb = self.stage_var_builder("shape_dec", device)?;
-            Trellis2ShapeVaeDecoder::load(vb, &Trellis2ShapeVaeConfig::flexi_dual_shape()).map_err(
-                |source| Lux3dError::CanonicalWeightsValidation {
-                    message: format!("failed to load TRELLIS.2 shape_dec: {source}"),
-                },
+            let torso_dtype = super::trellis2_vae::preferred_vae_torso_dtype(device);
+            Trellis2ShapeVaeDecoder::load_with_torso_dtype(
+                vb,
+                &Trellis2ShapeVaeConfig::flexi_dual_shape(),
+                torso_dtype,
             )
+            .map_err(|source| Lux3dError::CanonicalWeightsValidation {
+                message: format!("failed to load TRELLIS.2 shape_dec: {source}"),
+            })
         })
     }
 
@@ -1982,10 +1986,14 @@ impl Trellis2Pipeline {
     fn acquire_tex_dec(&self, device: &Device) -> Result<Arc<Trellis2TexDecoder>> {
         self.acquire_stage_model("tex_dec", "tex_dec", device, || {
             let vb = self.stage_var_builder("tex_dec", device)?;
-            Trellis2TexDecoder::load(vb, &Trellis2ShapeVaeConfig::tex_decoder()).map_err(|source| {
-                Lux3dError::CanonicalWeightsValidation {
-                    message: format!("failed to load TRELLIS.2 tex_dec: {source}"),
-                }
+            let torso_dtype = super::trellis2_vae::preferred_vae_torso_dtype(device);
+            Trellis2TexDecoder::load_with_torso_dtype(
+                vb,
+                &Trellis2ShapeVaeConfig::tex_decoder(),
+                torso_dtype,
+            )
+            .map_err(|source| Lux3dError::CanonicalWeightsValidation {
+                message: format!("failed to load TRELLIS.2 tex_dec: {source}"),
             })
         })
     }
@@ -2187,7 +2195,7 @@ impl Trellis2Pipeline {
                             message: format!(
                                 "Trellis2 SS init noise batch {batch} cannot seed {samples} samples"
                             ),
-                        })
+                        });
                     }
                 }
             }

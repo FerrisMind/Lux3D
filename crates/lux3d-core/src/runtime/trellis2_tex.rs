@@ -156,10 +156,22 @@ pub struct TexDecodeOutput {
 
 impl Trellis2TexDecoder {
     /// Load from a VarBuilder rooted at the stage tensors (canonical
-    /// package: `vb.pp("tex_dec")`).
+    /// package: `vb.pp("tex_dec")`). Keeps the F32 torso for CPU/reference
+    /// parity tests; use [`Self::load_with_torso_dtype`] for the GPU
+    /// mixed-precision path.
     pub fn load(
         vb: VarBuilder,
         config: &super::trellis2_vae::Trellis2ShapeVaeConfig,
+    ) -> CandleResult<Self> {
+        Self::load_with_torso_dtype(vb, config, DType::F32)
+    }
+
+    /// Load with an explicit torso compute dtype (`F32` or `F16`), matching
+    /// the shape decoder's mixed-precision policy.
+    pub fn load_with_torso_dtype(
+        vb: VarBuilder,
+        config: &super::trellis2_vae::Trellis2ShapeVaeConfig,
+        torso_dtype: DType,
     ) -> CandleResult<Self> {
         if config.pred_subdiv {
             candle_core::bail!(
@@ -175,7 +187,7 @@ impl Trellis2TexDecoder {
             );
         }
         Ok(Self {
-            inner: Trellis2ShapeVaeDecoder::load(vb, config)?,
+            inner: Trellis2ShapeVaeDecoder::load_with_torso_dtype(vb, config, torso_dtype)?,
         })
     }
 
