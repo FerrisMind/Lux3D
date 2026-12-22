@@ -30,11 +30,15 @@ pub use runtime::{RmbgConfig, RmbgModel};
 pub use weights::{
     AuxiliaryWeightSetPaths, AuxiliaryWeightsManifest, CanonicalChecksumEntry, CanonicalChecksums,
     CanonicalWeightSet, CanonicalWeightSetPaths, CanonicalWeightsManifest, CanonicalizationPlan,
-    FutureWeightLoader, ModelAssetOptions, QuantizeMergeSource, QuantizeOptions, QuantizeReport,
-    RawWeightFormat, WeightLocator, dtype_from_name, dtype_name, ensure_canonical_weights,
-    load_auxiliary_canonical_weights, load_canonical_weights, quantize_auxiliary_checkpoint,
-    quantize_checkpoint, quantize_checkpoint_with_merges, quantize_scribble_standalone,
-    resolve_scribble_dit_source,
+    FutureWeightLoader, GGUF_SHARD_OPTIONAL_KEY, GGUF_SHARD_PLAN_KEY, GGUF_SHARD_PREFIXES_KEY,
+    GGUF_SHARD_ROLE_KEY, GGUF_SPLIT_COUNT_KEY, GGUF_SPLIT_NO_KEY, GGUF_SPLIT_TENSORS_COUNT_KEY,
+    ModelAssetOptions, QuantizeMergeSource, QuantizeOptions, QuantizeReport, QuantizeShardReport,
+    RawWeightFormat, ShardSpec, TRELLIS2_DIT_PREFIXES, Trellis2ShardPlan, WeightLocator,
+    WeightShard, WeightShardSet, dtype_from_name, dtype_name, ensure_canonical_weights,
+    load_auxiliary_canonical_weights, load_canonical_weights, parse_shard_filename,
+    quantize_auxiliary_checkpoint, quantize_checkpoint, quantize_checkpoint_with_merges,
+    quantize_scribble_standalone, quantize_trellis2_shards, resolve_scribble_dit_source,
+    shard_filename, top_level_prefix, validate_prefixes_disjoint,
 };
 
 /// Families whose GPU timings and output parity were validated with candle's

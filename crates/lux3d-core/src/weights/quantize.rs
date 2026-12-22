@@ -11,7 +11,7 @@
 //! loaders reshape them back after dequantization
 //! ([`crate::runtime::nn_blocks::get_weight_shaped`]).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -26,6 +26,12 @@ use crate::{
     weights::{
         GGUF_FAMILY_KEY, GGUF_RESOLVED_CONFIG_KEY, GGUF_VARIANT_KEY, RESOLVED_CONFIG_FILENAME,
         TRIPOSG_SCRIBBLE_VARIANT,
+        shards::{
+            GGUF_SHARD_OPTIONAL_KEY, GGUF_SHARD_PLAN_KEY, GGUF_SHARD_PREFIXES_KEY,
+            GGUF_SHARD_ROLE_KEY, GGUF_SPLIT_COUNT_KEY, GGUF_SPLIT_NO_KEY,
+            GGUF_SPLIT_TENSORS_COUNT_KEY, ShardSpec, TRELLIS2_DIT_PREFIXES, Trellis2ShardPlan,
+            parse_shard_filename, shard_filename, top_level_prefix,
+        },
     },
 };
 
@@ -84,6 +90,19 @@ impl QuantizeMergeSource {
     }
 }
 
+/// Per-shard summary for a sharded GGUF quantization run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuantizeShardReport {
+    pub path: PathBuf,
+    pub split_no: u16,
+    pub role: String,
+    pub optional: bool,
+    pub tensors: usize,
+    pub quantized: usize,
+    pub fallback_tensors: usize,
+    pub output_bytes: u64,
+}
+
 /// Summary of a completed quantization run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QuantizeReport {
@@ -100,18 +119,42 @@ pub struct QuantizeReport {
     pub output_bytes: u64,
     /// Whether `resolved_config.json` was embedded for standalone loading.
     pub embedded_resolved_config: bool,
+    /// Written shards for a split GGUF run; empty for legacy single-file
+    /// output.
+    pub shards: Vec<QuantizeShardReport>,
 }
 
 impl QuantizeReport {
-    /// Human-readable one-line summary for the CLI.
+    /// Human-readable summary for the CLI.
+    ///
+    /// Legacy single-file runs render exactly one line. Sharded runs render a
+    /// summary line followed by one indented line per written shard.
     pub fn render(&self) -> String {
         let skipped = if self.skipped_tensors == 0 {
             String::new()
         } else {
             format!(", {} scalars skipped", self.skipped_tensors)
         };
-        format!(
-            "{}: {} tensors ({} {}, {} {}){skipped}, {:.2} GiB -> {:.2} GiB{}",
+        let embedded = if self.embedded_resolved_config {
+            ", resolved config embedded"
+        } else {
+            ""
+        };
+        if self.shards.is_empty() {
+            return format!(
+                "{}: {} tensors ({} {}, {} {}){skipped}, {:.2} GiB -> {:.2} GiB{embedded}",
+                self.output.display(),
+                self.tensors,
+                self.quantized,
+                dtype_name(self.dtype),
+                self.fallback_tensors,
+                dtype_name(self.fallback),
+                self.source_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                self.output_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+            );
+        }
+        let mut lines = vec![format!(
+            "{}: {} tensors ({} {}, {} {}){skipped}, {:.2} GiB -> {:.2} GiB{embedded}, {} shards",
             self.output.display(),
             self.tensors,
             self.quantized,
@@ -120,12 +163,29 @@ impl QuantizeReport {
             dtype_name(self.fallback),
             self.source_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
             self.output_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
-            if self.embedded_resolved_config {
-                ", resolved config embedded"
+            self.shards.len(),
+        )];
+        for shard in &self.shards {
+            let requirement = if shard.optional {
+                "optional"
             } else {
-                ""
-            },
-        )
+                "required"
+            };
+            lines.push(format!(
+                "  shard {} [{} {}]: {}: {} tensors ({} {}, {} {}), {:.2} GiB",
+                shard.split_no,
+                shard.role,
+                requirement,
+                shard.path.display(),
+                shard.tensors,
+                shard.quantized,
+                dtype_name(self.dtype),
+                shard.fallback_tensors,
+                dtype_name(self.fallback),
+                shard.output_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+            ));
+        }
+        lines.join("\n")
     }
 }
 
@@ -156,6 +216,352 @@ pub fn quantize_checkpoint_with_merges(
         options,
         merge_sources,
     )
+}
+
+/// Quantize a canonical TRELLIS.2 package into a split GGUF shard set.
+///
+/// `output_prefix` expands to
+/// `<prefix>-{split_no+1:05}-of-{split_count:05}.gguf` following the
+/// canonical TRELLIS.2 shard plan. Splits 0 (`base`), 1 (`512`), and 2
+/// (`resolutions-1024-1536`) are required; split 3 (`texture-mesh`,
+/// `shape_enc`) is written only when a merge source provides `shape_enc`
+/// tensors (3 shards without it, 4 shards with it). Empty `options.prefixes`
+/// defaults to the five DiT prefixes so only rank-2 `*.weight` tensors in
+/// those groups use `options.dtype`; an explicit prefix list overrides that
+/// policy.
+pub fn quantize_trellis2_shards(
+    source: &Path,
+    output_prefix: &Path,
+    options: QuantizeOptions,
+    merge_sources: &[QuantizeMergeSource],
+) -> Result<QuantizeReport> {
+    if !source.is_file() {
+        return Err(Lux3dError::MissingCanonicalArtifact {
+            path: source.to_path_buf(),
+        });
+    }
+    reject_activation_dtype(options.dtype)?;
+    reject_activation_dtype(options.fallback)?;
+
+    let resolved_config_path = source.with_file_name(RESOLVED_CONFIG_FILENAME);
+    if !resolved_config_path.is_file() {
+        return Err(Lux3dError::CanonicalWeightsValidation {
+            message: format!(
+                "TRELLIS.2 sharded quantization requires a sibling `{RESOLVED_CONFIG_FILENAME}` \
+                 at `{}`; single-file output without an embedded config is not supported for shards",
+                resolved_config_path.display()
+            ),
+        });
+    }
+
+    let mut options = options;
+    if options.prefixes.is_empty() {
+        options.prefixes = TRELLIS2_DIT_PREFIXES
+            .iter()
+            .map(|prefix| (*prefix).to_string())
+            .collect();
+    }
+
+    let family = ModelFamily::Trellis2.as_str();
+    let plan = Trellis2ShardPlan::canonical();
+    plan.validate()?;
+    // Splits 0, 1, and 2 are required; split 3 (`shape_enc`) is optional.
+    const OPTIONAL_SHARD_SPLIT_NO: u16 = 3;
+
+    let mut source_bytes = 0u64;
+    let mut entries = Vec::new();
+    let mut names = HashSet::new();
+    let mut skipped = 0usize;
+    load_source_tensors(
+        source,
+        "",
+        &options,
+        &mut names,
+        &mut entries,
+        &mut skipped,
+        &mut source_bytes,
+    )?;
+    for merge in merge_sources {
+        if merge.prefix.is_empty() {
+            return Err(Lux3dError::CanonicalWeightsValidation {
+                message: format!(
+                    "merge source `{}` has an empty tensor prefix",
+                    merge.path.display()
+                ),
+            });
+        }
+        load_source_tensors(
+            &merge.path,
+            &merge.prefix,
+            &options,
+            &mut names,
+            &mut entries,
+            &mut skipped,
+            &mut source_bytes,
+        )?;
+    }
+
+    let mut prefix_to_shard: HashMap<&str, usize> = HashMap::new();
+    for (index, spec) in plan.shards.iter().enumerate() {
+        for prefix in &spec.prefixes {
+            prefix_to_shard.insert(prefix.as_str(), index);
+        }
+    }
+    let mut groups: Vec<Vec<QuantizedEntry>> = (0..plan.shards.len()).map(|_| Vec::new()).collect();
+    for entry in entries {
+        let prefix = top_level_prefix(&entry.name);
+        let Some(&index) = prefix_to_shard.get(prefix) else {
+            return Err(Lux3dError::CanonicalWeightsValidation {
+                message: format!(
+                    "tensor `{}` belongs to unknown top-level prefix `{prefix}`; \
+                     the TRELLIS.2 shard plan does not define it",
+                    entry.name
+                ),
+            });
+        };
+        groups[index].push(entry);
+    }
+
+    let mut missing = Vec::new();
+    for (index, spec) in plan.shards.iter().enumerate() {
+        if spec.split_no == OPTIONAL_SHARD_SPLIT_NO {
+            continue;
+        }
+        for prefix in &spec.prefixes {
+            let present = groups[index]
+                .iter()
+                .any(|entry| top_level_prefix(&entry.name) == prefix.as_str());
+            if !present {
+                missing.push(prefix.clone());
+            }
+        }
+    }
+    if !missing.is_empty() {
+        return Err(Lux3dError::CanonicalWeightsValidation {
+            message: format!(
+                "missing required TRELLIS.2 shard tensor groups for prefixes: {}",
+                missing.join(", ")
+            ),
+        });
+    }
+
+    for group in groups.iter_mut() {
+        group.sort_by(|left, right| left.name.cmp(&right.name));
+    }
+    let included: Vec<(usize, &ShardSpec)> = plan
+        .shards
+        .iter()
+        .enumerate()
+        .filter(|(index, spec)| {
+            spec.split_no != OPTIONAL_SHARD_SPLIT_NO || !groups[*index].is_empty()
+        })
+        .collect();
+    let split_count =
+        u16::try_from(included.len()).map_err(|_| Lux3dError::CanonicalWeightsValidation {
+            message: format!(
+                "TRELLIS.2 shard plan has too many shards: {}",
+                included.len()
+            ),
+        })?;
+    if split_count == 0 {
+        return Err(Lux3dError::CanonicalWeightsValidation {
+            message: "TRELLIS.2 shard plan produced no shards".to_string(),
+        });
+    }
+    reject_stale_shard_files(output_prefix, split_count)?;
+    let total_tensors = groups.iter().map(Vec::len).sum::<usize>();
+    let total_tensors_i32 = i32::try_from(total_tensors).unwrap_or(i32::MAX);
+    let total_tensors_u32 = u32::try_from(total_tensors).unwrap_or(u32::MAX);
+    let plan_json = plan.to_json()?;
+    let (embedded_resolved_config, architecture) = resolve_embedded_config(source, family)?;
+    let family_label = family.to_string();
+
+    let mut shard_reports = Vec::with_capacity(included.len());
+    let mut total_output_bytes = 0u64;
+    let mut total_quantized = 0usize;
+    let mut total_fallback = 0usize;
+    for (index, spec) in included {
+        let group = &groups[index];
+        let path = shard_filename(output_prefix, spec.split_no, split_count);
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).map_err(|source| Lux3dError::ModelAssetIo {
+                    path: parent.to_path_buf(),
+                    source,
+                })?;
+            }
+        }
+        let mut metadata: Vec<(&str, gguf_file::Value)> = vec![
+            (GGUF_SPLIT_NO_KEY, gguf_file::Value::U16(spec.split_no)),
+            (GGUF_SPLIT_COUNT_KEY, gguf_file::Value::U16(split_count)),
+            (
+                GGUF_SPLIT_TENSORS_COUNT_KEY,
+                gguf_file::Value::I32(total_tensors_i32),
+            ),
+            (
+                GGUF_SHARD_ROLE_KEY,
+                gguf_file::Value::String(spec.role.clone()),
+            ),
+            (
+                GGUF_SHARD_OPTIONAL_KEY,
+                gguf_file::Value::Bool(spec.optional),
+            ),
+            (
+                GGUF_SHARD_PREFIXES_KEY,
+                gguf_file::Value::Array(
+                    spec.prefixes
+                        .iter()
+                        .map(|prefix| gguf_file::Value::String(prefix.clone()))
+                        .collect(),
+                ),
+            ),
+        ];
+        if spec.split_no == 0 {
+            metadata.extend([
+                (
+                    "general.architecture",
+                    gguf_file::Value::String(architecture.clone()),
+                ),
+                (
+                    GGUF_FAMILY_KEY,
+                    gguf_file::Value::String(family_label.clone()),
+                ),
+                (
+                    "lux3d.quantization",
+                    gguf_file::Value::String(dtype_name(options.dtype).into()),
+                ),
+                (
+                    "lux3d.dtype",
+                    gguf_file::Value::String(dtype_name(options.dtype).into()),
+                ),
+                (
+                    "lux3d.fallback_dtype",
+                    gguf_file::Value::String(dtype_name(options.fallback).into()),
+                ),
+                (
+                    "lux3d.tensor_count",
+                    gguf_file::Value::U32(total_tensors_u32),
+                ),
+            ]);
+            if let Some(config) = embedded_resolved_config.as_ref() {
+                metadata.push((
+                    GGUF_RESOLVED_CONFIG_KEY,
+                    gguf_file::Value::String(config.clone()),
+                ));
+            }
+            metadata.push((
+                GGUF_SHARD_PLAN_KEY,
+                gguf_file::Value::String(plan_json.clone()),
+            ));
+        }
+        let mut file = fs::File::create(&path).map_err(|source| Lux3dError::ModelAssetIo {
+            path: path.clone(),
+            source,
+        })?;
+        let metadata_refs: Vec<(&str, &gguf_file::Value)> = metadata
+            .iter()
+            .map(|(name, value)| (*name, value))
+            .collect();
+        let tensor_refs: Vec<(&str, &QTensor)> = group
+            .iter()
+            .map(|entry| (entry.name.as_str(), &entry.tensor))
+            .collect();
+        gguf_file::write(&mut file, &metadata_refs, &tensor_refs).map_err(|source| {
+            Lux3dError::CanonicalWeightsValidation {
+                message: format!("failed to write {}: {source}", path.display()),
+            }
+        })?;
+        drop(file);
+        let output_bytes = fs::metadata(&path)
+            .map_err(|source| Lux3dError::ModelAssetIo {
+                path: path.clone(),
+                source,
+            })?
+            .len();
+        let quantized = group.iter().filter(|entry| entry.quantized).count();
+        let fallback_tensors = group.len() - quantized;
+        total_output_bytes += output_bytes;
+        total_quantized += quantized;
+        total_fallback += fallback_tensors;
+        shard_reports.push(QuantizeShardReport {
+            path,
+            split_no: spec.split_no,
+            role: spec.role.clone(),
+            optional: spec.optional,
+            tensors: group.len(),
+            quantized,
+            fallback_tensors,
+            output_bytes,
+        });
+    }
+
+    Ok(QuantizeReport {
+        output: output_prefix.to_path_buf(),
+        dtype: options.dtype,
+        fallback: options.fallback,
+        tensors: total_tensors,
+        quantized: total_quantized,
+        fallback_tensors: total_fallback,
+        skipped_tensors: skipped,
+        source_bytes,
+        output_bytes: total_output_bytes,
+        embedded_resolved_config: embedded_resolved_config.is_some(),
+        shards: shard_reports,
+    })
+}
+
+/// Reject stale shard files for the same output prefix whose filename split
+/// count differs from the set about to be written (for example a leftover
+/// `-00001-of-00004.gguf` when writing 3 shards). A mixed directory breaks
+/// directory discovery with a multiple-first-split error, so fail before
+/// writing anything; stale files are never deleted automatically.
+fn reject_stale_shard_files(output_prefix: &Path, split_count: u16) -> Result<()> {
+    let Some(expected_name) = output_prefix.file_name() else {
+        return Ok(());
+    };
+    let dir = match output_prefix.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    if !dir.is_dir() {
+        return Ok(());
+    }
+    let entries = fs::read_dir(&dir).map_err(|source| Lux3dError::ModelAssetIo {
+        path: dir.clone(),
+        source,
+    })?;
+    let mut stale = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|source| Lux3dError::ModelAssetIo {
+            path: dir.clone(),
+            source,
+        })?;
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some((prefix, _, existing_split_count)) = parse_shard_filename(&path) else {
+            continue;
+        };
+        if prefix.file_name() == Some(expected_name) && existing_split_count != split_count {
+            stale.push(path);
+        }
+    }
+    if stale.is_empty() {
+        return Ok(());
+    }
+    stale.sort();
+    let listed = stale
+        .iter()
+        .map(|path| format!("`{}`", path.display()))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Err(Lux3dError::CanonicalWeightsValidation {
+        message: format!(
+            "cannot write {split_count} TRELLIS.2 GGUF shards to prefix `{}`: found stale shard file(s) from a different split count: {listed}; remove them or use a clean output prefix",
+            output_prefix.display()
+        ),
+    })
 }
 
 /// Resolve the TripoSG-scribble DiT safetensors from a raw
@@ -220,14 +626,7 @@ pub fn quantize_scribble_standalone(
             path: source.to_path_buf(),
         });
     }
-    if matches!(options.dtype, GgmlDType::Q8K | GgmlDType::Q8_1) {
-        return Err(Lux3dError::CanonicalWeightsValidation {
-            message: format!(
-                "{} is an activation-side GGML type, not a weight quantization; use q8_0",
-                dtype_name(options.dtype)
-            ),
-        });
-    }
+    reject_activation_dtype(options.dtype)?;
 
     let mut options = options;
     if options.prefixes.is_empty() {
@@ -420,18 +819,25 @@ fn quantize_checkpoint_with_family(
     quantize_checkpoint_with_family_and_merges(source, output, family, options, &[])
 }
 
+/// One loaded tensor plus the quantization-policy decision that produced it.
+///
+/// The decision is tracked separately from the stored dtype because the F16
+/// baseline stores quantized and fallback tensors with the same dtype.
+struct QuantizedEntry {
+    name: String,
+    tensor: QTensor,
+    quantized: bool,
+}
+
 /// Load one safetensors source, prefix its tensor names, and append the
-/// quantized tensors to the package. `source_bytes` accumulates the input
-/// sizes so the report covers the canonical file plus every merge source.
-#[allow(clippy::too_many_arguments)]
-fn append_source_tensors(
+/// quantized entries to `entries`. `source_bytes` accumulates the input sizes
+/// so reports cover the canonical file plus every merge source.
+fn load_source_tensors(
     source: &Path,
     prefix: &str,
     options: &QuantizeOptions,
     names: &mut HashSet<String>,
-    tensors: &mut Vec<(String, QTensor)>,
-    quantized: &mut usize,
-    fallback: &mut usize,
+    entries: &mut Vec<QuantizedEntry>,
     skipped: &mut usize,
     source_bytes: &mut u64,
 ) -> Result<()> {
@@ -454,7 +860,7 @@ fn append_source_tensors(
                 message: format!("failed to open {}: {err}", source.display()),
             }
         })?;
-    tensors.reserve(mmap.tensors().len());
+    entries.reserve(mmap.tensors().len());
     for (name, view) in mmap.tensors() {
         let output_name = if prefix.is_empty() {
             name.clone()
@@ -496,10 +902,8 @@ fn append_source_tensors(
             tensor
         };
         let dtype = if use_quant {
-            *quantized += 1;
             options.dtype
         } else {
-            *fallback += 1;
             options.fallback
         };
         let qtensor = QTensor::quantize(&stored, dtype).map_err(|source| {
@@ -510,7 +914,48 @@ fn append_source_tensors(
                 ),
             }
         })?;
-        tensors.push((output_name, qtensor));
+        entries.push(QuantizedEntry {
+            name: output_name,
+            tensor: qtensor,
+            quantized: use_quant,
+        });
+    }
+    Ok(())
+}
+
+/// Load one safetensors source, prefix its tensor names, and append the
+/// quantized tensors to the package. `source_bytes` accumulates the input
+/// sizes so the report covers the canonical file plus every merge source.
+#[allow(clippy::too_many_arguments)]
+fn append_source_tensors(
+    source: &Path,
+    prefix: &str,
+    options: &QuantizeOptions,
+    names: &mut HashSet<String>,
+    tensors: &mut Vec<(String, QTensor)>,
+    quantized: &mut usize,
+    fallback: &mut usize,
+    skipped: &mut usize,
+    source_bytes: &mut u64,
+) -> Result<()> {
+    let mut entries = Vec::new();
+    load_source_tensors(
+        source,
+        prefix,
+        options,
+        names,
+        &mut entries,
+        skipped,
+        source_bytes,
+    )?;
+    tensors.reserve(entries.len());
+    for entry in entries {
+        if entry.quantized {
+            *quantized += 1;
+        } else {
+            *fallback += 1;
+        }
+        tensors.push((entry.name, entry.tensor));
     }
     Ok(())
 }
@@ -527,14 +972,7 @@ fn quantize_checkpoint_with_family_and_merges(
             path: source.to_path_buf(),
         });
     }
-    if matches!(options.dtype, GgmlDType::Q8K | GgmlDType::Q8_1) {
-        return Err(Lux3dError::CanonicalWeightsValidation {
-            message: format!(
-                "{} is an activation-side GGML type, not a weight quantization; use q8_0",
-                dtype_name(options.dtype)
-            ),
-        });
-    }
+    reject_activation_dtype(options.dtype)?;
     let mut source_bytes = 0u64;
     let mut tensors = Vec::new();
     let mut names = HashSet::new();
@@ -578,35 +1016,7 @@ fn quantize_checkpoint_with_family_and_merges(
     // without `model.safetensors` / manifest / checksums. `general.architecture`
     // mirrors the config's top-level `architecture`, then `family`, then the
     // requested model family.
-    let resolved_config_path = source.with_file_name(RESOLVED_CONFIG_FILENAME);
-    let (embedded_resolved_config, architecture) = if resolved_config_path.is_file() {
-        let body = fs::read_to_string(&resolved_config_path).map_err(|source_err| {
-            Lux3dError::ModelAssetIo {
-                path: resolved_config_path.clone(),
-                source: source_err,
-            }
-        })?;
-        let parsed: serde_json::Value = serde_json::from_str(&body).map_err(|source_err| {
-            Lux3dError::CanonicalWeightsValidation {
-                message: format!(
-                    "failed to parse `{}`: {source_err}",
-                    resolved_config_path.display()
-                ),
-            }
-        })?;
-        let architecture = resolve_architecture(Some(&parsed), family);
-        let serialized = serde_json::to_string(&parsed).map_err(|source_err| {
-            Lux3dError::CanonicalWeightsValidation {
-                message: format!(
-                    "failed to re-serialize `{}`: {source_err}",
-                    resolved_config_path.display()
-                ),
-            }
-        })?;
-        (Some(serialized), architecture)
-    } else {
-        (None, resolve_architecture(None, family))
-    };
+    let (embedded_resolved_config, architecture) = resolve_embedded_config(source, family)?;
 
     write_quantized_package(
         output,
@@ -710,6 +1120,7 @@ fn write_quantized_package(
         source_bytes,
         output_bytes,
         embedded_resolved_config: embedded_resolved_config.is_some(),
+        shards: Vec::new(),
     })
 }
 
@@ -731,6 +1142,52 @@ fn should_quantize(name: &str, tensor: &Tensor, options: &QuantizeOptions) -> bo
     match tensor.dim(1) {
         Ok(row) => row % options.dtype.block_size() == 0,
         Err(_) => false,
+    }
+}
+
+fn reject_activation_dtype(dtype: GgmlDType) -> Result<()> {
+    if matches!(dtype, GgmlDType::Q8K | GgmlDType::Q8_1) {
+        return Err(Lux3dError::CanonicalWeightsValidation {
+            message: format!(
+                "{} is an activation-side GGML type, not a weight quantization; use q8_0",
+                dtype_name(dtype)
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// Read the sibling `resolved_config.json` next to `source`, returning the
+/// serialized JSON to embed and the `general.architecture` value.
+fn resolve_embedded_config(source: &Path, family: &str) -> Result<(Option<String>, String)> {
+    let resolved_config_path = source.with_file_name(RESOLVED_CONFIG_FILENAME);
+    if resolved_config_path.is_file() {
+        let body = fs::read_to_string(&resolved_config_path).map_err(|source_err| {
+            Lux3dError::ModelAssetIo {
+                path: resolved_config_path.clone(),
+                source: source_err,
+            }
+        })?;
+        let parsed: serde_json::Value = serde_json::from_str(&body).map_err(|source_err| {
+            Lux3dError::CanonicalWeightsValidation {
+                message: format!(
+                    "failed to parse `{}`: {source_err}",
+                    resolved_config_path.display()
+                ),
+            }
+        })?;
+        let architecture = resolve_architecture(Some(&parsed), family);
+        let serialized = serde_json::to_string(&parsed).map_err(|source_err| {
+            Lux3dError::CanonicalWeightsValidation {
+                message: format!(
+                    "failed to re-serialize `{}`: {source_err}",
+                    resolved_config_path.display()
+                ),
+            }
+        })?;
+        Ok((Some(serialized), architecture))
+    } else {
+        Ok((None, resolve_architecture(None, family)))
     }
 }
 
@@ -796,14 +1253,15 @@ mod tests {
     use super::{
         QuantizeMergeSource, QuantizeOptions, dtype_from_name, dtype_name,
         quantize_auxiliary_checkpoint, quantize_checkpoint, quantize_checkpoint_with_merges,
-        quantize_scribble_standalone, resolve_architecture, resolve_scribble_dit_source,
-        should_quantize,
+        quantize_scribble_standalone, quantize_trellis2_shards, resolve_architecture,
+        resolve_scribble_dit_source, should_quantize,
     };
     use crate::contracts::ModelFamily;
+    use crate::weights::shards::{Trellis2ShardPlan, shard_filename};
     use candle_core::quantized::{GgmlDType, gguf_file};
     use candle_core::{Device, Tensor};
-    use std::collections::HashMap;
-    use std::path::PathBuf;
+    use std::collections::{HashMap, HashSet};
+    use std::path::{Path, PathBuf};
 
     #[test]
     fn architecture_prefers_config_architecture_then_family() {
@@ -976,6 +1434,882 @@ mod tests {
             Some(gguf_file::Value::String(value)) => value,
             other => panic!("missing general.architecture: {other:?}"),
         }
+    }
+
+    fn metadata_u16(content: &gguf_file::Content, key: &str) -> u16 {
+        match content.metadata.get(key) {
+            Some(gguf_file::Value::U16(value)) => *value,
+            other => panic!("missing U16 `{key}`: {other:?}"),
+        }
+    }
+
+    fn metadata_i32(content: &gguf_file::Content, key: &str) -> i32 {
+        match content.metadata.get(key) {
+            Some(gguf_file::Value::I32(value)) => *value,
+            other => panic!("missing I32 `{key}`: {other:?}"),
+        }
+    }
+
+    fn metadata_u32(content: &gguf_file::Content, key: &str) -> u32 {
+        match content.metadata.get(key) {
+            Some(gguf_file::Value::U32(value)) => *value,
+            other => panic!("missing U32 `{key}`: {other:?}"),
+        }
+    }
+
+    fn metadata_bool(content: &gguf_file::Content, key: &str) -> bool {
+        match content.metadata.get(key) {
+            Some(gguf_file::Value::Bool(value)) => *value,
+            other => panic!("missing Bool `{key}`: {other:?}"),
+        }
+    }
+
+    fn metadata_string<'a>(content: &'a gguf_file::Content, key: &str) -> &'a str {
+        match content.metadata.get(key) {
+            Some(gguf_file::Value::String(value)) => value.as_str(),
+            other => panic!("missing String `{key}`: {other:?}"),
+        }
+    }
+
+    fn metadata_strings(content: &gguf_file::Content, key: &str) -> Vec<String> {
+        match content.metadata.get(key) {
+            Some(gguf_file::Value::Array(values)) => values
+                .iter()
+                .map(|value| match value {
+                    gguf_file::Value::String(text) => text.clone(),
+                    other => panic!("`{key}` array element is not String: {other:?}"),
+                })
+                .collect(),
+            other => panic!("missing Array `{key}`: {other:?}"),
+        }
+    }
+
+    /// Synthetic canonical TRELLIS.2 tensors covering all nine canonical
+    /// prefixes: rank-2 DiT weights, fallback tensors, and a rank-5 kernel.
+    fn tiny_trellis2_tensors() -> HashMap<String, Tensor> {
+        let cpu = Device::Cpu;
+        let mut tensors = HashMap::new();
+        let insert = |tensors: &mut HashMap<String, Tensor>, name: &str, shape: &[usize]| {
+            tensors.insert(
+                name.to_string(),
+                Tensor::rand(-0.05f32, 0.05f32, shape, &cpu).unwrap(),
+            );
+        };
+        // Split 0 prefixes.
+        insert(&mut tensors, "image_cond.blocks.0.proj.weight", &[32, 32]);
+        insert(&mut tensors, "image_cond.blocks.0.norm.weight", &[32]);
+        insert(&mut tensors, "ss_flow.blocks.0.attn.to_q.weight", &[32, 32]);
+        insert(&mut tensors, "ss_flow.blocks.0.norm.weight", &[32]);
+        insert(&mut tensors, "ss_dec.blocks.0.proj.weight", &[32, 32]);
+        insert(&mut tensors, "ss_dec.conv3d.weight", &[2, 3, 3, 3, 32]);
+        insert(
+            &mut tensors,
+            "shape_dit_512.blocks.0.attn.to_q.weight",
+            &[32, 32],
+        );
+        insert(&mut tensors, "shape_dit_512.blocks.0.bias", &[32]);
+        insert(&mut tensors, "shape_dec.blocks.0.proj.weight", &[32, 32]);
+        insert(
+            &mut tensors,
+            "tex_dit_512.blocks.0.attn.to_q.weight",
+            &[32, 32],
+        );
+        insert(&mut tensors, "tex_dit_512.blocks.0.norm.weight", &[32]);
+        insert(&mut tensors, "tex_dec.blocks.0.proj.weight", &[32, 32]);
+        // Split 1 prefixes.
+        insert(
+            &mut tensors,
+            "shape_dit_1024.blocks.0.attn.to_q.weight",
+            &[32, 32],
+        );
+        insert(&mut tensors, "shape_dit_1024.blocks.0.norm.weight", &[32]);
+        insert(
+            &mut tensors,
+            "tex_dit_1024.blocks.0.attn.to_q.weight",
+            &[32, 32],
+        );
+        insert(&mut tensors, "tex_dit_1024.blocks.0.bias", &[32]);
+        tensors
+    }
+
+    fn save_trellis2_source(dir: &Path, tensors: &HashMap<String, Tensor>) -> PathBuf {
+        let source = dir.join("model.safetensors");
+        candle_core::safetensors::save(tensors, &source).unwrap();
+        source
+    }
+
+    fn tiny_trellis2_checkpoint(dir: &Path, with_config: bool) -> PathBuf {
+        if with_config {
+            std::fs::write(
+                dir.join("resolved_config.json"),
+                r#"{"architecture":"Trellis2","hidden_size":32}"#,
+            )
+            .unwrap();
+        }
+        save_trellis2_source(dir, &tiny_trellis2_tensors())
+    }
+
+    fn tiny_trellis2_shape_enc_merge(dir: &Path) -> PathBuf {
+        let cpu = Device::Cpu;
+        let mut tensors = HashMap::new();
+        tensors.insert(
+            "input_layer.weight".to_string(),
+            Tensor::rand(-0.05f32, 0.05f32, (32, 32), &cpu).unwrap(),
+        );
+        tensors.insert(
+            "blocks.0.conv.weight".to_string(),
+            Tensor::rand(-0.05f32, 0.05f32, (2, 3, 3, 3, 32), &cpu).unwrap(),
+        );
+        let path = dir.join("shape_enc.safetensors");
+        candle_core::safetensors::save(&tensors, &path).unwrap();
+        path
+    }
+
+    #[test]
+    fn quantize_trellis2_shards_partitions_and_metadata() {
+        let dir = scratch_dir("trellis2-shards");
+        let source = tiny_trellis2_checkpoint(&dir, true);
+        let merge_path = tiny_trellis2_shape_enc_merge(&dir);
+        let prefix = dir.join("trellis2-q8_0");
+        let report = quantize_trellis2_shards(
+            &source,
+            &prefix,
+            QuantizeOptions::default(),
+            &[QuantizeMergeSource::new(&merge_path, "shape_enc")],
+        )
+        .unwrap();
+
+        let shard0 = shard_filename(&prefix, 0, 4);
+        let shard1 = shard_filename(&prefix, 1, 4);
+        let shard2 = shard_filename(&prefix, 2, 4);
+        let shard3 = shard_filename(&prefix, 3, 4);
+        assert_eq!(
+            shard0.file_name().unwrap().to_str().unwrap(),
+            "trellis2-q8_0-00001-of-00004.gguf"
+        );
+        assert_eq!(
+            shard1.file_name().unwrap().to_str().unwrap(),
+            "trellis2-q8_0-00002-of-00004.gguf"
+        );
+        assert_eq!(
+            shard2.file_name().unwrap().to_str().unwrap(),
+            "trellis2-q8_0-00003-of-00004.gguf"
+        );
+        assert_eq!(
+            shard3.file_name().unwrap().to_str().unwrap(),
+            "trellis2-q8_0-00004-of-00004.gguf"
+        );
+        for path in [&shard0, &shard1, &shard2, &shard3] {
+            assert!(path.is_file(), "missing shard {}", path.display());
+        }
+
+        let c0 = read_gguf(&shard0);
+        let c1 = read_gguf(&shard1);
+        let c2 = read_gguf(&shard2);
+        let c3 = read_gguf(&shard3);
+
+        let split0_prefixes: Vec<String> =
+            ["image_cond", "ss_flow", "ss_dec", "shape_dec", "tex_dec"]
+                .iter()
+                .map(|prefix| (*prefix).to_string())
+                .collect();
+        let split1_prefixes: Vec<String> = ["shape_dit_512", "tex_dit_512"]
+            .iter()
+            .map(|prefix| (*prefix).to_string())
+            .collect();
+        let split2_prefixes: Vec<String> = ["shape_dit_1024", "tex_dit_1024"]
+            .iter()
+            .map(|prefix| (*prefix).to_string())
+            .collect();
+        let split3_prefixes = vec!["shape_enc".to_string()];
+
+        for (content, split_no, count, role, optional, prefixes) in [
+            (&c0, 0u16, 18, "base", false, &split0_prefixes),
+            (&c1, 1u16, 18, "512", true, &split1_prefixes),
+            (
+                &c2,
+                2u16,
+                18,
+                "resolutions-1024-1536",
+                true,
+                &split2_prefixes,
+            ),
+            (&c3, 3u16, 18, "texture-mesh", true, &split3_prefixes),
+        ] {
+            assert_eq!(metadata_u16(content, "split.no"), split_no);
+            assert_eq!(metadata_u16(content, "split.count"), 4);
+            assert_eq!(metadata_i32(content, "split.tensors.count"), count);
+            assert_eq!(metadata_string(content, "lux3d.shard.role"), role);
+            assert_eq!(metadata_bool(content, "lux3d.shard.optional"), optional);
+            assert_eq!(&metadata_strings(content, "lux3d.shard.prefixes"), prefixes);
+            assert!(!content.metadata.contains_key("general.alignment"));
+        }
+        assert_eq!(c0.metadata.len(), 14);
+        assert_eq!(c1.metadata.len(), 6);
+        assert_eq!(c2.metadata.len(), 6);
+        assert_eq!(c3.metadata.len(), 6);
+
+        assert_eq!(metadata_string(&c0, "general.architecture"), "Trellis2");
+        assert_eq!(metadata_string(&c0, "lux3d.family"), "trellis2");
+        assert_eq!(metadata_string(&c0, "lux3d.quantization"), "q8_0");
+        assert_eq!(metadata_string(&c0, "lux3d.dtype"), "q8_0");
+        assert_eq!(metadata_string(&c0, "lux3d.fallback_dtype"), "f16");
+        assert_eq!(metadata_u32(&c0, "lux3d.tensor_count"), 18);
+        let embedded: serde_json::Value =
+            serde_json::from_str(metadata_string(&c0, "lux3d.resolved_config")).unwrap();
+        assert_eq!(embedded["hidden_size"], 32);
+        let plan = Trellis2ShardPlan::from_json(metadata_string(&c0, "lux3d.shard_plan")).unwrap();
+        assert_eq!(plan, Trellis2ShardPlan::canonical());
+        assert_eq!(plan.shards.len(), 4);
+        for content in [&c1, &c2, &c3] {
+            for key in [
+                "general.architecture",
+                "lux3d.family",
+                "lux3d.quantization",
+                "lux3d.dtype",
+                "lux3d.fallback_dtype",
+                "lux3d.tensor_count",
+                "lux3d.resolved_config",
+                "lux3d.shard_plan",
+            ] {
+                assert!(
+                    !content.metadata.contains_key(key),
+                    "non-first shard must not carry `{key}`"
+                );
+            }
+        }
+
+        let mut seen = HashSet::new();
+        for (content, prefixes) in [
+            (&c0, &split0_prefixes),
+            (&c1, &split1_prefixes),
+            (&c2, &split2_prefixes),
+            (&c3, &split3_prefixes),
+        ] {
+            for name in content.tensor_infos.keys() {
+                assert!(seen.insert(name.clone()), "duplicate tensor `{name}`");
+                let top = name.split('.').next().unwrap();
+                assert!(
+                    prefixes.iter().any(|prefix| prefix == top),
+                    "tensor `{name}` is in the wrong shard"
+                );
+            }
+        }
+        assert_eq!(c0.tensor_infos.len(), 8);
+        assert_eq!(c1.tensor_infos.len(), 4);
+        assert_eq!(c2.tensor_infos.len(), 4);
+        assert_eq!(c3.tensor_infos.len(), 2);
+        let mut expected_names: HashSet<String> = tiny_trellis2_tensors().into_keys().collect();
+        expected_names.insert("shape_enc.input_layer.weight".to_string());
+        expected_names.insert("shape_enc.blocks.0.conv.weight".to_string());
+        assert_eq!(seen, expected_names);
+
+        // Split 0 (`base`) keeps `ss_flow` as the only DiT-policy group.
+        assert_eq!(
+            c0.tensor_infos["ss_flow.blocks.0.attn.to_q.weight"].ggml_dtype,
+            GgmlDType::Q8_0
+        );
+        for name in [
+            "ss_flow.blocks.0.norm.weight",
+            "image_cond.blocks.0.proj.weight",
+            "image_cond.blocks.0.norm.weight",
+            "ss_dec.blocks.0.proj.weight",
+            "shape_dec.blocks.0.proj.weight",
+            "tex_dec.blocks.0.proj.weight",
+        ] {
+            assert_eq!(
+                c0.tensor_infos[name].ggml_dtype,
+                GgmlDType::F16,
+                "`{name}` must use the fallback dtype"
+            );
+        }
+        let conv = &c0.tensor_infos["ss_dec.conv3d.weight"];
+        assert_eq!(conv.ggml_dtype, GgmlDType::F16);
+        assert_eq!(conv.shape.dims(), &[2 * 3 * 3 * 3 * 32]);
+
+        // Split 1 (`512`) holds the 512 DiTs.
+        assert_eq!(
+            c1.tensor_infos["shape_dit_512.blocks.0.attn.to_q.weight"].ggml_dtype,
+            GgmlDType::Q8_0
+        );
+        assert_eq!(
+            c1.tensor_infos["tex_dit_512.blocks.0.attn.to_q.weight"].ggml_dtype,
+            GgmlDType::Q8_0
+        );
+        assert_eq!(
+            c1.tensor_infos["shape_dit_512.blocks.0.bias"].ggml_dtype,
+            GgmlDType::F16
+        );
+        assert_eq!(
+            c1.tensor_infos["tex_dit_512.blocks.0.norm.weight"].ggml_dtype,
+            GgmlDType::F16
+        );
+
+        // Split 2 (`resolutions-1024-1536`) holds the 1024/1536 DiTs.
+        assert_eq!(
+            c2.tensor_infos["shape_dit_1024.blocks.0.attn.to_q.weight"].ggml_dtype,
+            GgmlDType::Q8_0
+        );
+        assert_eq!(
+            c2.tensor_infos["tex_dit_1024.blocks.0.attn.to_q.weight"].ggml_dtype,
+            GgmlDType::Q8_0
+        );
+        assert_eq!(
+            c2.tensor_infos["shape_dit_1024.blocks.0.norm.weight"].ggml_dtype,
+            GgmlDType::F16
+        );
+        assert_eq!(
+            c2.tensor_infos["tex_dit_1024.blocks.0.bias"].ggml_dtype,
+            GgmlDType::F16
+        );
+
+        // Split 3 (`texture-mesh`) holds `shape_enc`.
+        assert_eq!(
+            c3.tensor_infos["shape_enc.input_layer.weight"].ggml_dtype,
+            GgmlDType::F16
+        );
+        let shape_conv = &c3.tensor_infos["shape_enc.blocks.0.conv.weight"];
+        assert_eq!(shape_conv.ggml_dtype, GgmlDType::F16);
+        assert_eq!(shape_conv.shape.dims(), &[2 * 3 * 3 * 3 * 32]);
+
+        assert_eq!(report.output, prefix);
+        assert_eq!(report.dtype, GgmlDType::Q8_0);
+        assert_eq!(report.fallback, GgmlDType::F16);
+        assert_eq!(report.tensors, 18);
+        assert_eq!(report.quantized, 5);
+        assert_eq!(report.fallback_tensors, 13);
+        assert_eq!(report.skipped_tensors, 0);
+        assert!(report.embedded_resolved_config);
+        assert_eq!(
+            report.source_bytes,
+            std::fs::metadata(&source).unwrap().len()
+                + std::fs::metadata(&merge_path).unwrap().len()
+        );
+        assert_eq!(report.shards.len(), 4);
+        assert_eq!(report.shards[0].path, shard0);
+        assert_eq!(report.shards[0].split_no, 0);
+        assert_eq!(report.shards[0].role, "base");
+        assert!(!report.shards[0].optional);
+        assert_eq!(report.shards[0].tensors, 8);
+        assert_eq!(report.shards[0].quantized, 1);
+        assert_eq!(report.shards[0].fallback_tensors, 7);
+        assert_eq!(report.shards[1].path, shard1);
+        assert_eq!(report.shards[1].split_no, 1);
+        assert_eq!(report.shards[1].role, "512");
+        assert!(report.shards[1].optional);
+        assert_eq!(report.shards[1].tensors, 4);
+        assert_eq!(report.shards[1].quantized, 2);
+        assert_eq!(report.shards[1].fallback_tensors, 2);
+        assert_eq!(report.shards[2].path, shard2);
+        assert_eq!(report.shards[2].split_no, 2);
+        assert_eq!(report.shards[2].role, "resolutions-1024-1536");
+        assert!(report.shards[2].optional);
+        assert_eq!(report.shards[2].tensors, 4);
+        assert_eq!(report.shards[2].quantized, 2);
+        assert_eq!(report.shards[2].fallback_tensors, 2);
+        assert_eq!(report.shards[3].path, shard3);
+        assert_eq!(report.shards[3].split_no, 3);
+        assert_eq!(report.shards[3].role, "texture-mesh");
+        assert!(report.shards[3].optional);
+        assert_eq!(report.shards[3].tensors, 2);
+        assert_eq!(report.shards[3].quantized, 0);
+        assert_eq!(report.shards[3].fallback_tensors, 2);
+        for shard in &report.shards {
+            assert_eq!(
+                shard.output_bytes,
+                std::fs::metadata(&shard.path).unwrap().len()
+            );
+        }
+        assert_eq!(
+            report.output_bytes,
+            report
+                .shards
+                .iter()
+                .map(|shard| shard.output_bytes)
+                .sum::<u64>()
+        );
+
+        let rendered = report.render();
+        let lines: Vec<&str> = rendered.lines().collect();
+        assert_eq!(lines.len(), 5, "unexpected shard report: {rendered}");
+        assert!(lines[0].contains("18 tensors"));
+        assert!(lines[0].contains("5 q8_0"));
+        assert!(lines[0].contains("13 f16"));
+        assert!(lines[0].contains("4 shards"));
+        for (line, shard) in lines[1..].iter().zip(&report.shards) {
+            assert!(line.contains(&shard.path.display().to_string()));
+            assert!(line.contains(&shard.role));
+            assert!(line.contains(if shard.optional {
+                "optional"
+            } else {
+                "required"
+            }));
+            assert!(line.contains(&format!("{} tensors", shard.tensors)));
+            assert!(line.contains(&format!("{} q8_0", shard.quantized)));
+            assert!(line.contains(&format!("{} f16", shard.fallback_tensors)));
+            assert!(line.contains("GiB"));
+        }
+
+        // Re-running produces byte-identical shards (deterministic metadata and
+        // per-shard tensor order).
+        let repeat_prefix = dir.join("trellis2-q8_0-repeat");
+        let repeat = quantize_trellis2_shards(
+            &source,
+            &repeat_prefix,
+            QuantizeOptions::default(),
+            &[QuantizeMergeSource::new(&merge_path, "shape_enc")],
+        )
+        .unwrap();
+        assert_eq!(repeat.shards.len(), 4);
+        for (left, right) in report.shards.iter().zip(&repeat.shards) {
+            assert_eq!(
+                std::fs::read(&left.path).unwrap(),
+                std::fs::read(&right.path).unwrap(),
+                "shard output must be deterministic"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quantize_trellis2_shards_f16_baseline_keeps_policy_counts() {
+        let dir = scratch_dir("trellis2-f16");
+        let source = tiny_trellis2_checkpoint(&dir, true);
+        let merge_path = tiny_trellis2_shape_enc_merge(&dir);
+        let prefix = dir.join("trellis2-f16");
+        let options = QuantizeOptions {
+            dtype: GgmlDType::F16,
+            fallback: GgmlDType::F16,
+            ..QuantizeOptions::default()
+        };
+        let report = quantize_trellis2_shards(
+            &source,
+            &prefix,
+            options,
+            &[QuantizeMergeSource::new(&merge_path, "shape_enc")],
+        )
+        .unwrap();
+        for split_no in 0..4 {
+            let content = read_gguf(&shard_filename(&prefix, split_no, 4));
+            for (name, info) in &content.tensor_infos {
+                assert_eq!(
+                    info.ggml_dtype,
+                    GgmlDType::F16,
+                    "`{name}` must be stored as F16 in the baseline"
+                );
+            }
+        }
+        let c0 = read_gguf(&shard_filename(&prefix, 0, 4));
+        assert_eq!(metadata_string(&c0, "lux3d.quantization"), "f16");
+        assert_eq!(metadata_string(&c0, "lux3d.dtype"), "f16");
+        assert_eq!(metadata_string(&c0, "lux3d.fallback_dtype"), "f16");
+        // Policy decisions are tracked independently from the stored dtype.
+        assert_eq!(report.tensors, 18);
+        assert_eq!(report.quantized, 5);
+        assert_eq!(report.fallback_tensors, 13);
+        assert_eq!(report.shards.len(), 4);
+        assert_eq!(report.shards[0].quantized, 1);
+        assert_eq!(report.shards[0].fallback_tensors, 7);
+        assert_eq!(report.shards[1].quantized, 2);
+        assert_eq!(report.shards[1].fallback_tensors, 2);
+        assert_eq!(report.shards[2].quantized, 2);
+        assert_eq!(report.shards[2].fallback_tensors, 2);
+        assert_eq!(report.shards[3].quantized, 0);
+        assert_eq!(report.shards[3].fallback_tensors, 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quantize_trellis2_shards_without_shape_enc_writes_three_shards() {
+        let dir = scratch_dir("trellis2-three-shards");
+        let source = tiny_trellis2_checkpoint(&dir, true);
+        let prefix = dir.join("trellis2-q8_0");
+        let report =
+            quantize_trellis2_shards(&source, &prefix, QuantizeOptions::default(), &[]).unwrap();
+        let shard0 = shard_filename(&prefix, 0, 3);
+        let shard1 = shard_filename(&prefix, 1, 3);
+        let shard2 = shard_filename(&prefix, 2, 3);
+        assert_eq!(
+            shard0.file_name().unwrap().to_str().unwrap(),
+            "trellis2-q8_0-00001-of-00003.gguf"
+        );
+        assert_eq!(
+            shard1.file_name().unwrap().to_str().unwrap(),
+            "trellis2-q8_0-00002-of-00003.gguf"
+        );
+        assert_eq!(
+            shard2.file_name().unwrap().to_str().unwrap(),
+            "trellis2-q8_0-00003-of-00003.gguf"
+        );
+        assert!(shard0.is_file() && shard1.is_file() && shard2.is_file());
+        assert!(!shard_filename(&prefix, 0, 4).exists());
+        assert!(!shard_filename(&prefix, 3, 4).exists());
+        assert!(!shard_filename(&prefix, 3, 3).exists());
+
+        let c0 = read_gguf(&shard0);
+        let c1 = read_gguf(&shard1);
+        let c2 = read_gguf(&shard2);
+        assert_eq!(metadata_u16(&c0, "split.no"), 0);
+        assert_eq!(metadata_u16(&c0, "split.count"), 3);
+        assert_eq!(metadata_u16(&c1, "split.no"), 1);
+        assert_eq!(metadata_u16(&c1, "split.count"), 3);
+        assert_eq!(metadata_u16(&c2, "split.no"), 2);
+        assert_eq!(metadata_u16(&c2, "split.count"), 3);
+        assert_eq!(metadata_i32(&c0, "split.tensors.count"), 16);
+        assert_eq!(metadata_i32(&c1, "split.tensors.count"), 16);
+        assert_eq!(metadata_i32(&c2, "split.tensors.count"), 16);
+        assert_eq!(metadata_u32(&c0, "lux3d.tensor_count"), 16);
+        assert_eq!(metadata_string(&c0, "general.architecture"), "Trellis2");
+        assert_eq!(metadata_string(&c0, "lux3d.quantization"), "q8_0");
+        assert_eq!(metadata_string(&c0, "lux3d.dtype"), "q8_0");
+        assert!(c0.metadata.contains_key("lux3d.resolved_config"));
+        assert!(report.embedded_resolved_config);
+        assert_eq!(c0.metadata.len(), 14);
+        assert_eq!(c1.metadata.len(), 6);
+        assert_eq!(c2.metadata.len(), 6);
+
+        let plan = Trellis2ShardPlan::from_json(metadata_string(&c0, "lux3d.shard_plan")).unwrap();
+        assert_eq!(plan, Trellis2ShardPlan::canonical());
+        assert_eq!(plan.shards.len(), 4);
+
+        assert_eq!(report.tensors, 16);
+        assert_eq!(report.quantized, 5);
+        assert_eq!(report.fallback_tensors, 11);
+        assert_eq!(report.shards.len(), 3);
+        assert_eq!(report.shards[0].path, shard0);
+        assert_eq!(report.shards[0].role, "base");
+        assert_eq!(report.shards[0].tensors, 8);
+        assert_eq!(report.shards[0].quantized, 1);
+        assert_eq!(report.shards[0].fallback_tensors, 7);
+        assert_eq!(report.shards[1].path, shard1);
+        assert_eq!(report.shards[1].role, "512");
+        assert_eq!(report.shards[1].tensors, 4);
+        assert_eq!(report.shards[1].quantized, 2);
+        assert_eq!(report.shards[1].fallback_tensors, 2);
+        assert_eq!(report.shards[2].path, shard2);
+        assert_eq!(report.shards[2].role, "resolutions-1024-1536");
+        assert_eq!(report.shards[2].tensors, 4);
+        assert_eq!(report.shards[2].quantized, 2);
+        assert_eq!(report.shards[2].fallback_tensors, 2);
+        assert!(report.shards.iter().all(|shard| shard.split_no < 3));
+        assert_eq!(report.render().lines().count(), 4);
+        assert_eq!(c0.tensor_infos.len(), 8);
+        assert_eq!(c1.tensor_infos.len(), 4);
+        assert_eq!(c2.tensor_infos.len(), 4);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quantize_trellis2_shards_rejects_stale_shards_for_same_prefix() {
+        let dir = scratch_dir("trellis2-stale");
+        let source = tiny_trellis2_checkpoint(&dir, true);
+        let prefix = dir.join("trellis2-q8_0");
+
+        // Leftover 4-shard file blocks a 3-shard write before any output.
+        let stale = shard_filename(&prefix, 0, 4);
+        std::fs::write(&stale, b"stale").unwrap();
+        let error = quantize_trellis2_shards(&source, &prefix, QuantizeOptions::default(), &[])
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("stale shard"), "{error}");
+        assert!(
+            error.contains("trellis2-q8_0-00001-of-00004.gguf"),
+            "{error}"
+        );
+        assert!(
+            error.contains("remove them or use a clean output prefix"),
+            "{error}"
+        );
+        for split_no in 0..3 {
+            assert!(!shard_filename(&prefix, split_no, 3).exists());
+        }
+        std::fs::remove_file(&stale).unwrap();
+
+        // Leftover 3-shard file blocks a 4-shard write before any output.
+        let stale = shard_filename(&prefix, 0, 3);
+        std::fs::write(&stale, b"stale").unwrap();
+        let merge_path = tiny_trellis2_shape_enc_merge(&dir);
+        let error = quantize_trellis2_shards(
+            &source,
+            &prefix,
+            QuantizeOptions::default(),
+            &[QuantizeMergeSource::new(&merge_path, "shape_enc")],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("stale shard"), "{error}");
+        assert!(
+            error.contains("trellis2-q8_0-00001-of-00003.gguf"),
+            "{error}"
+        );
+        for split_no in 0..4 {
+            assert!(!shard_filename(&prefix, split_no, 4).exists());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quantize_trellis2_shards_three_shard_roundtrip_routes_missing_shape_enc() {
+        let dir = scratch_dir("trellis2-roundtrip");
+        let source = tiny_trellis2_checkpoint(&dir, true);
+        let out = dir.join("shards");
+        let prefix = out.join("trellis2-q8_0");
+        let report =
+            quantize_trellis2_shards(&source, &prefix, QuantizeOptions::default(), &[]).unwrap();
+        assert_eq!(report.shards.len(), 3);
+
+        let weights = crate::weights::load_canonical_weights(
+            ModelFamily::Trellis2,
+            crate::weights::ModelAssetOptions {
+                canonical_dir: Some(out.clone()),
+                cache_dir: None,
+            },
+        )
+        .unwrap();
+        let set = weights.shards.as_ref().expect("sharded set");
+        assert_eq!(set.split_count, 3);
+        assert_eq!(set.shards.len(), 3);
+        assert_eq!(weights.canonical_file, shard_filename(&prefix, 0, 3));
+        assert_eq!(
+            set.shard_for_prefix("shape_dit_512").unwrap().path,
+            shard_filename(&prefix, 1, 3)
+        );
+        assert_eq!(
+            set.shard_for_prefix("shape_dit_1024").unwrap().path,
+            shard_filename(&prefix, 2, 3)
+        );
+        assert!(set.shard_for_prefix("shape_enc").is_none());
+        let error = set
+            .ensure_prefix_available("shape_enc", "TRELLIS.2 `--texture-mesh`")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("TRELLIS.2 `--texture-mesh`"), "{error}");
+        assert!(error.contains("optional GGUF shard 4 of 4"), "{error}");
+        assert!(error.contains("-00004-of-00004.gguf"), "{error}");
+        assert!(!error.contains("4 of 3"), "{error}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quantize_trellis2_shards_rejects_unknown_top_level_prefix() {
+        let dir = scratch_dir("trellis2-unknown");
+        let mut tensors = tiny_trellis2_tensors();
+        tensors.insert(
+            "mystery.blocks.0.weight".to_string(),
+            Tensor::rand(-0.05f32, 0.05f32, (32, 32), &Device::Cpu).unwrap(),
+        );
+        let source = save_trellis2_source(&dir, &tensors);
+        std::fs::write(
+            dir.join("resolved_config.json"),
+            r#"{"architecture":"Trellis2","hidden_size":32}"#,
+        )
+        .unwrap();
+        let prefix = dir.join("out");
+        let error = quantize_trellis2_shards(&source, &prefix, QuantizeOptions::default(), &[])
+            .unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("unknown"), "unexpected error: {message}");
+        assert!(message.contains("mystery"), "unexpected error: {message}");
+        assert!(!shard_filename(&prefix, 0, 3).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quantize_trellis2_shards_rejects_missing_required_prefixes() {
+        let dir = scratch_dir("trellis2-missing");
+        let mut tensors = tiny_trellis2_tensors();
+        tensors.retain(|name, _| {
+            !name.starts_with("tex_dec.")
+                && !name.starts_with("tex_dit_512.")
+                && !name.starts_with("shape_dit_1024.")
+        });
+        let source = save_trellis2_source(&dir, &tensors);
+        std::fs::write(
+            dir.join("resolved_config.json"),
+            r#"{"architecture":"Trellis2","hidden_size":32}"#,
+        )
+        .unwrap();
+        let merge_path = tiny_trellis2_shape_enc_merge(&dir);
+        let prefix = dir.join("out");
+        let error = quantize_trellis2_shards(
+            &source,
+            &prefix,
+            QuantizeOptions::default(),
+            &[QuantizeMergeSource::new(&merge_path, "shape_enc")],
+        )
+        .unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("missing"), "unexpected error: {message}");
+        assert!(message.contains("tex_dec"), "unexpected error: {message}");
+        assert!(
+            message.contains("tex_dit_512"),
+            "unexpected error: {message}"
+        );
+        assert!(
+            message.contains("shape_dit_1024"),
+            "unexpected error: {message}"
+        );
+        assert!(!shard_filename(&prefix, 0, 3).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quantize_trellis2_shards_rejects_source_without_resolved_config() {
+        let dir = scratch_dir("trellis2-no-config");
+        let source = tiny_trellis2_checkpoint(&dir, false);
+        let prefix = dir.join("trellis2-no-config");
+        let error = quantize_trellis2_shards(&source, &prefix, QuantizeOptions::default(), &[])
+            .unwrap_err();
+        let message = error.to_string();
+        assert!(
+            message.contains("resolved_config.json"),
+            "unexpected error: {message}"
+        );
+        let expected_path = dir.join("resolved_config.json");
+        assert!(
+            message.contains(&expected_path.display().to_string()),
+            "error must name the expected config path: {message}"
+        );
+        for (split_no, split_count) in [(0, 3), (1, 3), (2, 3), (0, 4), (1, 4), (2, 4), (3, 4)] {
+            assert!(
+                !shard_filename(&prefix, split_no, split_count).exists(),
+                "sharded quantization must not write files when config is missing"
+            );
+        }
+        let entries: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["model.safetensors".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quantize_trellis2_shards_rejects_activation_dtypes() {
+        let dir = scratch_dir("trellis2-dtype");
+        let source = tiny_trellis2_checkpoint(&dir, false);
+        let prefix = dir.join("out");
+        for options in [
+            QuantizeOptions {
+                dtype: GgmlDType::Q8K,
+                ..QuantizeOptions::default()
+            },
+            QuantizeOptions {
+                dtype: GgmlDType::Q8_1,
+                ..QuantizeOptions::default()
+            },
+            QuantizeOptions {
+                fallback: GgmlDType::Q8K,
+                ..QuantizeOptions::default()
+            },
+            QuantizeOptions {
+                fallback: GgmlDType::Q8_1,
+                ..QuantizeOptions::default()
+            },
+        ] {
+            let error = quantize_trellis2_shards(&source, &prefix, options, &[]).unwrap_err();
+            assert!(
+                error.to_string().contains("activation-side"),
+                "unexpected error: {error}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quantize_trellis2_shards_prefix_override_changes_policy() {
+        let dir = scratch_dir("trellis2-prefix-override");
+        let source = tiny_trellis2_checkpoint(&dir, true);
+        let merge_path = tiny_trellis2_shape_enc_merge(&dir);
+        let prefix = dir.join("trellis2-shape-dec");
+        let options = QuantizeOptions {
+            prefixes: vec!["shape_dec.".to_string()],
+            ..QuantizeOptions::default()
+        };
+        let report = quantize_trellis2_shards(
+            &source,
+            &prefix,
+            options,
+            &[QuantizeMergeSource::new(&merge_path, "shape_enc")],
+        )
+        .unwrap();
+        let c0 = read_gguf(&shard_filename(&prefix, 0, 4));
+        let c1 = read_gguf(&shard_filename(&prefix, 1, 4));
+        let c2 = read_gguf(&shard_filename(&prefix, 2, 4));
+        let c3 = read_gguf(&shard_filename(&prefix, 3, 4));
+        assert_eq!(
+            c0.tensor_infos["shape_dec.blocks.0.proj.weight"].ggml_dtype,
+            GgmlDType::Q8_0
+        );
+        for name in [
+            "ss_flow.blocks.0.attn.to_q.weight",
+            "ss_dec.blocks.0.proj.weight",
+            "image_cond.blocks.0.proj.weight",
+            "tex_dec.blocks.0.proj.weight",
+        ] {
+            assert_eq!(
+                c0.tensor_infos[name].ggml_dtype,
+                GgmlDType::F16,
+                "`{name}` must stay in the fallback dtype under the explicit prefix override"
+            );
+        }
+        for name in [
+            "shape_dit_512.blocks.0.attn.to_q.weight",
+            "tex_dit_512.blocks.0.attn.to_q.weight",
+        ] {
+            assert_eq!(
+                c1.tensor_infos[name].ggml_dtype,
+                GgmlDType::F16,
+                "`{name}` must stay in the fallback dtype under the explicit prefix override"
+            );
+        }
+        assert_eq!(
+            c2.tensor_infos["shape_dit_1024.blocks.0.attn.to_q.weight"].ggml_dtype,
+            GgmlDType::F16
+        );
+        assert_eq!(
+            c3.tensor_infos["shape_enc.input_layer.weight"].ggml_dtype,
+            GgmlDType::F16
+        );
+        assert_eq!(report.quantized, 1);
+        assert_eq!(report.fallback_tensors, 17);
+        assert_eq!(report.shards[0].quantized, 1);
+        assert_eq!(report.shards[0].fallback_tensors, 7);
+        assert_eq!(report.shards[1].quantized, 0);
+        assert_eq!(report.shards[1].fallback_tensors, 4);
+        assert_eq!(report.shards[2].quantized, 0);
+        assert_eq!(report.shards[2].fallback_tensors, 4);
+        assert_eq!(report.shards[3].quantized, 0);
+        assert_eq!(report.shards[3].fallback_tensors, 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_quantize_report_render_stays_single_line() {
+        let dir = scratch_dir("legacy-render");
+        let source = tiny_checkpoint(&dir, false);
+        let output = dir.join("model.gguf");
+        let report = quantize_checkpoint(
+            &source,
+            &output,
+            ModelFamily::Vggt,
+            QuantizeOptions::default(),
+        )
+        .unwrap();
+        assert!(report.shards.is_empty());
+        let rendered = report.render();
+        assert_eq!(
+            rendered.lines().count(),
+            1,
+            "legacy render changed: {rendered}"
+        );
+        assert!(rendered.starts_with(&format!(
+            "{}: 4 tensors (1 q8_0, 3 f16), 1 scalars skipped, ",
+            output.display()
+        )));
+        assert!(rendered.contains("GiB -> "));
+        assert!(!rendered.contains("shards"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

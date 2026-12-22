@@ -40,9 +40,13 @@ Examples:
       --binary target/release/lux3d-cli.exe \
       --reference /path/to/canonical-weights/trellis2 \
       --variant q4_k=/path/to/quantized/trellis2-q4_k.gguf \
+      --variant q8_0=/path/to/quantized/trellis2-q8_0-shards \
       --source test-assets/mesh-input.png --device cuda \
       --output-dir out/eval-trellis2 -- \
       --pipeline-type 512 --steps 12 --texture false --seed 42
+
+  TRELLIS.2 variants may be standalone `.gguf` files or sharded GGUF package
+  directories (pass the directory holding the `-00001-of-*` first split).
 
   python scripts/eval_quantization.py triposg --scribble \
       --binary target/release/lux3d-cli.exe \
@@ -160,7 +164,7 @@ def main() -> int:
         action="append",
         default=[],
         metavar="NAME=PATH",
-        help="quantized package directory, e.g. q8_0=/models/triposg-q8_0",
+        help="quantized package directory or .gguf file, e.g. q8_0=/models/triposg-q8_0",
     )
     parser.add_argument("--source", required=True, type=Path)
     parser.add_argument("--device", default="cuda")

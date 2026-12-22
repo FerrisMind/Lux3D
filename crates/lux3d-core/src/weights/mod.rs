@@ -6,9 +6,10 @@ pub use auxiliary::{
 };
 pub(crate) use candle_nn::VarBuilder;
 pub use quantize::{
-    QuantizeMergeSource, QuantizeOptions, QuantizeReport, dtype_from_name, dtype_name,
-    quantize_auxiliary_checkpoint, quantize_checkpoint, quantize_checkpoint_with_merges,
-    quantize_scribble_standalone, resolve_scribble_dit_source,
+    QuantizeMergeSource, QuantizeOptions, QuantizeReport, QuantizeShardReport, dtype_from_name,
+    dtype_name, quantize_auxiliary_checkpoint, quantize_checkpoint,
+    quantize_checkpoint_with_merges, quantize_scribble_standalone, quantize_trellis2_shards,
+    resolve_scribble_dit_source,
 };
 pub use shards::{
     GGUF_SHARD_OPTIONAL_KEY, GGUF_SHARD_PLAN_KEY, GGUF_SHARD_PREFIXES_KEY, GGUF_SHARD_ROLE_KEY,

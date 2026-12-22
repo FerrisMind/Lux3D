@@ -24,7 +24,7 @@ use lux3d_core::{
     ModelAssetOptions, ModelFamily, QuantizeMergeSource, QuantizeOptions, Trellis2PipelineType,
     WeightLocator, dtype_from_name, ensure_canonical_weights, quantize_auxiliary_checkpoint,
     quantize_checkpoint, quantize_checkpoint_with_merges, quantize_scribble_standalone,
-    resolve_scribble_dit_source,
+    quantize_trellis2_shards, resolve_scribble_dit_source,
 };
 
 #[derive(Debug, Parser, PartialEq)]
@@ -293,7 +293,7 @@ pub struct QuantizeArgs {
 
     #[arg(
         long,
-        help = "Output GGUF path; use the package's `model.gguf` name for auto-detection."
+        help = "Output GGUF path; use the package's `model.gguf` name for auto-detection. With `--shards`, this is the file prefix (`<prefix>-00001-of-0000N.gguf`)."
     )]
     pub output: PathBuf,
 
@@ -351,6 +351,12 @@ pub struct QuantizeArgs {
         help = "Build one standalone TripoSG-scribble GGUF containing the DINOv2 image encoder, DiT, VAE decoder, CLIP text encoder and tokenizer. `--source` must be the raw `VAST-AI/TripoSG-scribble` checkpoint directory. By default rank-2 linear weights in the DiT and VAE are quantized (the VAE Q8_0 path is measured near-lossless and much faster for SDF mesh decode); DINOv2/CLIP stay in the fallback dtype because their Q8_0 conditioning drift reaches the mesh. Pass `--prefix` to override the set."
     )]
     pub standalone: bool,
+
+    #[arg(
+        long,
+        help = "Opt-in TRELLIS.2 sharded output: write llama.cpp-style split GGUFs (`<prefix>-00001-of-0000N.gguf`). `--output` is a file prefix; without `--shards`, the default single `model.gguf` output is unchanged."
+    )]
+    pub shards: bool,
 }
 
 #[derive(Debug, Clone, Args, PartialEq, Eq)]
@@ -732,7 +738,7 @@ pub struct RunArgs {
 
     #[arg(
         long,
-        help = "Path to a canonical package directory, a directory containing `model.gguf`, or a standalone `.gguf` file. For `triposg --mode scribble` this is a canonical `triposg-scribble` package, a standalone scribble package (`.gguf` file or a directory containing only `model.gguf`), the raw `VAST-AI/TripoSG-scribble` checkpoint directory, or a legacy DiT-only `.gguf` (remaining weights resolve from LUX3D_TRIPOSG_SCRIBBLE_MODEL_DIR / models/TripoSG-scribble)."
+        help = "Path to a canonical package directory, a directory containing `model.gguf`, or a standalone `.gguf` file. For TRELLIS.2 this may also be a sharded GGUF directory or its first split file (`*-00001-of-*.gguf`); legacy canonical packages and monolithic `model.gguf` files keep loading unchanged. For `triposg --mode scribble` this is a canonical `triposg-scribble` package, a standalone scribble package (`.gguf` file or a directory containing only `model.gguf`), the raw `VAST-AI/TripoSG-scribble` checkpoint directory, or a legacy DiT-only `.gguf` (remaining weights resolve from LUX3D_TRIPOSG_SCRIBBLE_MODEL_DIR / models/TripoSG-scribble)."
     )]
     pub model_path: Option<PathBuf>,
 
@@ -1388,7 +1394,35 @@ pub fn quantize_weights(args: QuantizeArgs) -> anyhow::Result<String> {
         all_2d: args.all_2d,
         prefixes: args.prefix.clone(),
     };
-    let report = if args.scribble {
+    let report = if args.shards {
+        if args.aux_family.is_some() {
+            anyhow::bail!(
+                "`--shards` is only for TRELLIS.2; it cannot be combined with `--aux-family`"
+            );
+        }
+        if args.standalone {
+            anyhow::bail!(
+                "`--shards` is only for TRELLIS.2; it cannot be combined with `--standalone`"
+            );
+        }
+        if args.scribble {
+            anyhow::bail!(
+                "`--shards` is only for TRELLIS.2; it cannot be combined with `--scribble`"
+            );
+        }
+        let family = args
+            .family
+            .ok_or_else(|| anyhow::anyhow!("FAMILY is required with `--shards`"))?;
+        if family != Family::Trellis2 {
+            anyhow::bail!("`--shards` is only supported for TRELLIS.2; pass `trellis2` as FAMILY");
+        }
+        let merges = match (&args.merge_source, &args.merge_prefix) {
+            (Some(source), Some(prefix)) => vec![QuantizeMergeSource::new(source, prefix)],
+            (None, None) => Vec::new(),
+            _ => unreachable!("clap enforces --merge-source/--merge-prefix pairing"),
+        };
+        quantize_trellis2_shards(&args.source, &args.output, options, &merges)?
+    } else if args.scribble {
         if args.aux_family.is_some() {
             anyhow::bail!("`--scribble` cannot be combined with `--aux-family`");
         }
@@ -7724,6 +7758,128 @@ mod tests {
             error.to_string().contains("--scribble"),
             "unexpected clap error: {error}"
         );
+    }
+
+    #[test]
+    fn parses_trellis2_sharded_quantize_flags() {
+        let cli = Cli::parse_from([
+            "lux3d",
+            "weights",
+            "quantize",
+            "trellis2",
+            "--shards",
+            "--source",
+            "in.safetensors",
+            "--output",
+            "trellis2-f16",
+            "--dtype",
+            "f16",
+            "--fallback-dtype",
+            "f16",
+        ]);
+        let Command::Weights(args) = cli.command else {
+            panic!("expected weights command");
+        };
+        let super::WeightsCommand::Quantize(args) = args.command else {
+            panic!("expected weights quantize command");
+        };
+        assert!(args.shards, "--shards must be set");
+        assert_eq!(PathBuf::from("trellis2-f16"), args.output);
+    }
+
+    fn parse_quantize_args(args: &[&str]) -> super::QuantizeArgs {
+        let mut argv = vec!["lux3d", "weights", "quantize"];
+        argv.extend_from_slice(args);
+        let cli = Cli::parse_from(argv);
+        let Command::Weights(args) = cli.command else {
+            panic!("expected weights command");
+        };
+        let super::WeightsCommand::Quantize(args) = args.command else {
+            panic!("expected weights quantize command");
+        };
+        args
+    }
+
+    #[test]
+    fn sharded_quantize_rejects_non_trellis2_and_incompatible_flags() {
+        let cases: &[(&[&str], &[&str])] = &[
+            (
+                &[
+                    "vggt",
+                    "--shards",
+                    "--source",
+                    "missing-shards-source.safetensors",
+                    "--output",
+                    "missing-shards-output",
+                    "--dtype",
+                    "f16",
+                    "--fallback-dtype",
+                    "f16",
+                ],
+                &["--shards", "TRELLIS.2"],
+            ),
+            (
+                &[
+                    "--shards",
+                    "--aux-family",
+                    "rmbg",
+                    "--source",
+                    "missing-shards-source.safetensors",
+                    "--output",
+                    "missing-shards-output",
+                    "--dtype",
+                    "f16",
+                    "--fallback-dtype",
+                    "f16",
+                ],
+                &["--shards", "--aux-family", "TRELLIS.2"],
+            ),
+            (
+                &[
+                    "trellis2",
+                    "--shards",
+                    "--scribble",
+                    "--source",
+                    "missing-shards-source.safetensors",
+                    "--output",
+                    "missing-shards-output",
+                    "--dtype",
+                    "f16",
+                    "--fallback-dtype",
+                    "f16",
+                ],
+                &["--shards", "--scribble", "TRELLIS.2"],
+            ),
+            (
+                &[
+                    "trellis2",
+                    "--shards",
+                    "--scribble",
+                    "--standalone",
+                    "--source",
+                    "missing-shards-source.safetensors",
+                    "--output",
+                    "missing-shards-output",
+                    "--dtype",
+                    "f16",
+                    "--fallback-dtype",
+                    "f16",
+                ],
+                &["--shards", "--standalone", "TRELLIS.2"],
+            ),
+        ];
+        for (argv, expected) in cases {
+            let args = parse_quantize_args(argv);
+            let error = super::quantize_weights(args)
+                .expect_err(&format!("quantize args must be rejected: {argv:?}"));
+            let message = error.to_string();
+            for needle in *expected {
+                assert!(
+                    message.contains(needle),
+                    "expected `{needle}` in error `{message}` for args {argv:?}"
+                );
+            }
+        }
     }
 
     #[test]
