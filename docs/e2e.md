@@ -80,7 +80,9 @@ remesh bottleneck (same reasoning as the matrix row above). Every standalone
 TRELLIS.2 GGUF variant (`f16`, `q8_0`, `q6_k`, `q5_k`, `q4_k`) embeds the shape
 encoder as 284 `shape_enc.*` tensors (each package is built with
 `weights quantize ... --merge-source ckpts/shape_enc_next_dc_f16c32_fp16.safetensors --merge-prefix shape_enc`),
-so `--texture-mesh` uses the same standalone package as image-to-3D. The
+and sharded TRELLIS.2 GGUF packages (`weights quantize trellis2 --shards ...`)
+place the same tensors in shard 4 (`texture-mesh` role), so `--texture-mesh` uses the same package as
+image-to-3D. The
 default scenario uses `trellis2-q4_k`; set `LUX3D_E2E_TRELLIS2_TEXTURE_MODEL` to
 another package for comparison (the `q8_0` build was validated the same way),
 or to the raw checkpoint tree at `candle-3d/models/TRELLIS.2-4B`. The encoder

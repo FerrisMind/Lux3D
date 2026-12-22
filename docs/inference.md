@@ -124,11 +124,16 @@ cargo run -p lux3d-cli --features cuda -- run trellis2 --model-path <canonical-t
 # TRELLIS.2 texturing of an existing mesh (upstream Trellis2TexturingPipeline):
 # --source is the condition image, --texture-mesh accepts .glb/.obj/.ply/.stl, output must be .glb.
 # The shape encoder comes from the raw `ckpts/shape_enc_next_dc_f16c32_fp16.safetensors`,
-# from `external/shape_enc/model.safetensors` beside a canonical/GGUF package, or from
-# `shape_enc.*` tensors embedded in a standalone GGUF (`weights quantize --merge-source`).
-# `--texture-resolution` 512|1024|1536 (default 1024; 1536 shares the 1024 conditioning/DiT).
-# A standalone GGUF package with the embedded encoder is fully self-contained:
-cargo run -p lux3d-cli --features cuda -- run trellis2 --model-path <standalone-trellis2-gguf-dir> --rmbg-model-path <canonical-rmbg2-dir> --source <condition-image> --texture-mesh <input-mesh.glb> --texture-resolution 512 --output textured.glb
+# from `external/shape_enc/model.safetensors` beside a canonical/GGUF package, from
+# `shape_enc.*` tensors embedded in a standalone GGUF (`weights quantize --merge-source`),
+# or from shard 4 (`texture-mesh` role) of a sharded GGUF package
+# (`weights quantize trellis2 --shards`).
+# `--texture-resolution` 512|1024|1536 (default 1024; 1536 shares the 1024 conditioning/DiT;
+# 512 with a sharded package needs shard 2 (`512`), 1024/1536 need shard 3
+# (`resolutions-1024-1536`), and `--texture-mesh` needs shard 4 unless an
+# `external/shape_enc` sidecar exists).
+# A standalone or sharded GGUF package with the embedded encoder is fully self-contained:
+cargo run -p lux3d-cli --features cuda -- run trellis2 --model-path <trellis2-gguf-dir> --rmbg-model-path <canonical-rmbg2-dir> --source <condition-image> --texture-mesh <input-mesh.glb> --texture-resolution 512 --output textured.glb
 cargo run -p lux3d-cli --features cuda -- run trellis2 --model-path <raw-TRELLIS.2-4B-dir> --rmbg-model-path <raw-RMBG-2.0-dir> --source <condition-image> --texture-mesh <input-mesh.glb> --texture-resolution 1536 --output textured.glb
 
 # Auto-download canonical packages from Hugging Face into the user cache
@@ -207,6 +212,33 @@ Real-weight coverage: all 18 e2e scenarios pass on CUDA, Vulkan and WGPU
   empty mesh for `--num-shapes 2`).
 - **TripoSG VAE decode** always runs dense F32 on WGPU, which also avoids a
   candle hot-ring alias at 512 latent tokens.
+- **TRELLIS.2 precision:** the five dense DiT stages (`ss_flow`,
+  `shape_dit_512/1024`, `tex_dit_512/1024`) load F16 weights on every
+  supported GPU backend (CUDA/Vulkan/WGPU) and use native F16 block math when
+  supported (CUDA always, Vulkan `shaderFloat16`, WGPU `SHADER_F16`). Adapters without native F16 keep F16
+  weight storage and fall back to F32 block math via per-layer casts;
+  `LUX3D_TRELLIS2_F16_BLOCK=0/1` overrides the gate (ignored on CPU). The
+  sparse shape/texture VAE decoders follow the same gate for their ConvNeXt/C2S
+  torso, with F32 `from_latent`/`output_layer`, F32 norm parameters and F32
+  norm math; large sparse-conv rows, MLPs and 2-D norms are row-chunked to
+  bound VRAM. CPU keeps the F32 DiT/VAE path. Measured RTX 3060 peaks:
+  CUDA 3.82 GiB geometry-only / 3.95 GiB full textured 512 (12 steps), Vulkan
+  4.24 GiB and WGPU 10.6 GiB for 2-step geometry (WGPU device peak includes
+  allocator/staging reservation; 8 GiB RX 570 WGPU recorded OOM at 512, while
+  Vulkan on RX 570 completed 2-step 512 geometry in 195 s with a finite mesh).
+- **Quantized TRELLIS.2 inference:** the default GGUF policy packs only the
+  five DiT stages' rank-2 linears (`QMatMul`); DINOv3, `ss_dec`, the sparse VAE
+  decoders and `shape_enc` stay dense fallback tensors (F16 in GGUF). On
+  CUDA/Vulkan packed weights stay compressed and `QMatMul` runs with F32
+  activations (outputs cast back to the block dtype); on WGPU the default
+  dequantizes packed weights once at load to dense F16 for the F16 DiT stage
+  builder (`LUX3D_WGPU_DEQUANT_WEIGHTS=0` keeps packed weights; `=f16` forces
+  dense F16). Standard TRELLIS.2 q8_0/K-quant packages leave the VAE dense F16
+  (mixed-precision decode on native-F16 GPUs); even if a custom GGUF quantizes
+  VAE linears, `Linear::Quant::forward` widens F16 inputs to F32 for `QMatMul`
+  and narrows the output back. Rebuilt-CLI q8_0 standalone 2-step geometry
+  (RTX 3060) passed on CUDA (3596 MiB peak, 38 s), Vulkan (4890 MiB, 51 s) and
+  WGPU (11,286 MiB device-level, 130 s); all outputs finite.
 
 ## O-Voxel volume commands
 

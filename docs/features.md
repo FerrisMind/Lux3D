@@ -895,7 +895,7 @@ PBR voxel sidecar pair.
 
 **Functions:**
 - `runtime/trellis2.rs:Trellis2TextureExportOptions` — `enabled` / `texture_size` (default 2048, multiple of 8 in 8..=8192) / `uv_unwrap`; skips cleanly when disabled, unwrap off, or the mesh carries no 6-channel PBR payload ✅
-- `runtime/trellis2.rs:build_trellis2_textured_mesh()` — xatlas UV unwrap over the post-processed mesh, area-weighted vertex normals, sparse-trilinear PBR bake at `texture_size` into `Trellis2Stages::textured`; `geometry/uv_atlas.rs:uv_unwrap()` welds duplicate-position vertices (relative epsilon 1e-6 of the bbox diagonal) before charting so `repair_non_manifold_edges` vertex splits do not turn every split sheet into its own chart, while `vmapping` still points at the original input indices ✅
+- `runtime/trellis2.rs:build_trellis2_textured_mesh()` — xatlas UV unwrap over the post-processed mesh, area-weighted vertex normals, sparse-trilinear PBR bake at `texture_size` into `Trellis2Stages::textured`; `geometry/uv_atlas.rs:uv_unwrap()` welds duplicate-position vertices (relative epsilon 1e-6 of the bbox diagonal), runs the reference normal-cone pre-clustering (`geometry/normal_cones.rs`, `pi/2`, 256-round cap), feeds each chartable cluster to xatlas as its own `AddMesh` mesh and packs once, while `vmapping` still points at the original input indices ✅
 - `export/trellis2.rs:Trellis2ExportStage::write_textured_glb()` — glTF 2.0 binary with POSITION/NORMAL/TEXCOORD_0 + u32 indices, embedded PNG base-color (RGBA) + metallic-roughness textures, reference material (`metallicFactor = 1`, `roughnessFactor = 1`, `alphaMode = "OPAQUE"`, `doubleSided = false` when the mesh was remeshed and `true` otherwise, `postprocess.py:303`), upstream glTF axis conversion `(x, y, z) -> (x, z, -y)` and UV V flip ✅
 - `export/trellis2.rs:write_pbr_vox()` / `write_pbr_json()` — `<stem>.pbrvox.bin` + `<stem>.pbr.json` sidecar pair (sparse PBR voxel grid, 6 channels per voxel) ✅
 - `cli.rs:RunArgs` `--texture-size` (CLI range 64..=8192; upstream reference allows 1024..4096 step 1024) / `--no-texture-export` / `--no-uv-unwrap`, wired through `trellis2_run_options_from_args` -> `Trellis2RunOptions.texture_export`; `reject_trellis2_only_options` rejects the flags for every other family ✅
@@ -907,8 +907,8 @@ GLB parse-back incl. embedded PNG decode, `textured_export_skips_cleanly`,
 rejection cases ✅
 
 **Cost/notes:** the xatlas UV unwrap and the PBR bake run on the CPU after the GPU pipeline —
-budget extra wall time that scales with `texture_size` squared (~42 s unwrap + ~9 s bake for
-an 80k-triangle sphere at 2048 in this tree).
+measured on the full 512 output (987,068 faces): 18.4 s unwrap + 27.9 s bake at 4096;
+cost scales with face/chart count and `texture_size` squared.
 Uncovered atlas texels are filled with a TELEA-approximation inpaint (iterative nearest-valid
 onion-peel with `1/distance^2` weighting), an approximation of the reference
 `cv2.inpaint(..., INPAINT_TELEA)`; bake statistics (`charts`/`atlases`/`atlas_size`/
@@ -1079,9 +1079,10 @@ As a user, I can texture an existing mesh from one condition image and write a t
   then validates the guided decode reconstructs the voxel set ✅
 - `runtime/trellis2_texture.rs:Trellis2Pipeline::load_shape_encoder()` /
   `load_trellis2_shape_encoder_from_model_assets()` — raw stage file,
-  `external/shape_enc/model.safetensors` beside a canonical package, or
+  `external/shape_enc/model.safetensors` beside a canonical package,
   `shape_enc.*` tensors in a merged canonical safetensors file or standalone
-  GGUF (`weights quantize --merge-source`) ✅
+  GGUF (`weights quantize --merge-source`), or shard 4 (`texture-mesh` role)
+  of a sharded TRELLIS.2 GGUF package (`weights quantize trellis2 --shards`) ✅
 - `runtime/trellis2.rs:build_trellis2_textured_mesh()` — xatlas unwrap + area-weighted
   normals + PBR bake into `Trellis2Stages::textured` ✅
 - `export/trellis2.rs:Trellis2ExportStage::write_textured_glb()` — embedded PNGs, UVs,
@@ -1133,41 +1134,55 @@ As a user, I know exactly which flags apply and what the output contains.
   imported mesh's `ImportedMesh::uvs`, so an input with UVs keeps them while a mesh
   without UVs still unwraps.
 - Duplicate-position vertices (including `repair_non_manifold_edges` splits) are welded
-  before charting, UV seams duplicate vertices, and xatlas' non-parameterizable
-  (zero-area) faces are dropped from the atlas index buffer ✅
+  before charting, UV seams duplicate vertices, and faces xatlas cannot parameterize
+  (zero-area) are kept at their original positions with collapsed UVs ✅
 - No cleanup, decimation, component removal or remeshing in texturing mode; input topology
   is kept except for the UV split ✅
 - The shape encoder runs F32; upstream `use_fp16 = true` casts the block torso. The
   fixture manifest records ~1.3e-2 max mean-latent delta from the F16 reference ✅
+- The shape/texture sparse VAE decoders mirror upstream mixed precision on GPU backends:
+  `from_latent`, `output_layer` and LayerNorm math stay F32 (norms keep F32 parameters),
+  while the ConvNeXt/C2S torso runs F16 on CUDA, Vulkan `shaderFloat16`, and WGPU
+  `SHADER_F16`; CPU and no-F16 adapters keep the F32 torso. Large sparse-conv rows,
+  ConvNeXt MLPs and 2-D norm intermediates are row-chunked to bound VRAM ✅
 - Guide logits are occupancy constants (`+1`/`-1`), not learned `to_subdiv` outputs; the
   decoder's child row order differs from the upstream cache but downstream sampling is
   order-insensitive ✅
-- xatlas approximates the cumesh unwrap: no normal-cone threshold or `smooth_strength`
-  mapping, `max_iterations = 1`, two-pass packing for an exact `texture_size` atlas;
-  extra atlases are merged vertically into one UV frame ✅
-- xatlas + bake are CPU-bound: ~42 s unwrap + ~9 s bake for an 80k-triangle sphere at
-  2048 (release build, this tree); cost scales with `texture_size^2` ✅
+- `uv_unwrap` welds duplicate positions, runs the reference normal-cone pre-clustering
+  (`geometry/normal_cones.rs`: threshold `1.5707963`, area `0.1`, perimeter `1e-4`,
+  256-round cap), then uses stock xatlas per chartable cluster (`max_iterations = 1`)
+  and one stock pack; xatlas parameterization replaces cumesh's `smooth_strength`
+  mapping, and packed UVs are normalized to `[0, 1]^2` ✅
+- xatlas + bake are CPU-bound: measured on the full 512 output (987,068 faces) at
+  4096: 18.4 s unwrap + 27.9 s bake; cost scales with face/chart count and
+  `texture_size^2` ✅
 - Uncovered texels use a TELEA approximation (onion-peel, `1/d^2`), not `cv2.inpaint` ✅
 
 **Weight requirement:** the canonical package in this tree predates the shape-encoder
 merge. The encoder loads `<model-dir>/ckpts/shape_enc_next_dc_f16c32_fp16.safetensors`
 (raw checkpoint layout), `<model-dir>/external/shape_enc/model.safetensors` (sidecar next
 to a canonical `model.gguf`), or `shape_enc.*` tensors embedded in a merged safetensors
-file or standalone GGUF (`weights quantize --merge-source ... --merge-prefix shape_enc`).
+file, a standalone GGUF, or shard 4 (`texture-mesh` role) of a sharded
+TRELLIS.2 GGUF package
+(`weights quantize ... --merge-source ... --merge-prefix shape_enc`; add `--shards`
+for a sharded package).
 A q8\_0 GGUF + external fp16 encoder + `external/dinov3` package completed
-the CUDA texturing smoke (`--texture-resolution 512 --texture-size 512`) on the q8 512
-shape output (507,540 vertices / 1,000,200 faces): 3,241 charts, 2 atlases, 110,789 valid
-texels, 30 MB PBR GLB with base-color and metallic-roughness PNGs. A geometry-only q8 1024
-run (`--no-postprocess`, 12,679,988 faces) unwraps to 164 charts / 2 atlases at 512 in
-647 s, confirming chart count tracks connected components (plus normal-based splitting),
-not raw face count. Geometry-only q8\_0 512 smoke on the same package also passed on
-Vulkan and WGPU with `cpu_fallback=0` and valid `[-0.5, 0.5]` GLBs. Release-CLI wall time
-for one sampler step (q8\_0, 512, `--no-postprocess`) is 22.0 s (CUDA), 55.9 s (Vulkan)
-and 97.6 s (WGPU), down from 97 / 129 / 303 s. The WGPU gain comes from routing ragged
-F16 sparse-conv GEMMs to the register-tiled kernel and unrolling the WGPU GEMM register
-tiles (their dynamically indexed accumulator arrays were lowered to local memory); the
-Vulkan residual is WDDM submission/drain latency, not GEMM math. The isolated SS 3D
-decoder is 0.6–1.8 s after the layout/kernel fixes.
+the CUDA texturing smoke (`--texture-resolution 512 --texture-size 512`). On
+the current full 512 export (987,068 faces, 4096) the unwrap runs the
+normal-cone pre-clustering (10,405 clusters: 10,389 chartable / 16 uncharted),
+produces 23,963 xatlas charts, and packs them into one atlas (18.4 s unwrap +
+27.9 s bake); chart count comes from the normal-cone clusters and xatlas
+splits, not raw face count. Geometry-only q8\_0 512 smoke on the same package
+also passed on Vulkan and WGPU with `cpu_fallback=0` and valid `[-0.5, 0.5]`
+GLBs. Rebuilt release-CLI wall time for two-step q8\_0 512 geometry-only
+(`--no-postprocess` on the standalone package) is 38 s / 3596 MiB peak on CUDA,
+51 s / 4890 MiB on Vulkan, and 130 s / 11,286 MiB device-level on WGPU; the
+earlier one-step timings were 22.0 s / 55.9 s / 97.6 s. The WGPU gain comes
+from routing ragged F16 sparse-conv GEMMs to the register-tiled kernel and
+unrolling the WGPU GEMM register tiles (their dynamically indexed accumulator
+arrays were lowered to local memory); the Vulkan residual is WDDM
+submission/drain latency, not GEMM math. The isolated SS 3D decoder is 0.6–1.8 s
+after the layout/kernel fixes.
 
 **Tests:** CLI `run_args` texture-mesh mapping/rejection cases; `trellis2_texture`
 missing-checkpoint test ✅
@@ -1341,20 +1356,23 @@ Also touched: `crates/lux3d-core/tests/vggt_export.rs` (fixture gains empty `pos
 - **TRELLIS.2 texturing weights:** the canonical `model.safetensors` in this tree lacks
   `shape_enc`; `--texture-mesh` needs the raw stage file, an
   `external/shape_enc/model.safetensors` sidecar (plus `external/dinov3` for older
-  quantized GGUF layouts), or a standalone GGUF built with
-  `weights quantize --merge-source ... --merge-prefix shape_enc`. A package with none
-  fails with a clear error.
-- **TRELLIS.2 `1536_cascade`:** variant dispatch and token-budget math are tested; no
-  real-weight end-to-end run is recorded.
+  quantized GGUF layouts), a standalone GGUF built with
+  `weights quantize --merge-source ... --merge-prefix shape_enc`, or shard 4
+  (`texture-mesh` role) of a sharded GGUF package built with
+  `weights quantize trellis2 --shards`. A package with none fails with a clear error.
+- **TRELLIS.2 `1536_cascade`:** variant dispatch and token-budget math are tested; a
+  real-weight run on a 12 GiB RTX 3060 is recorded as OOM at shape VAE decode
+  (`CUDA_ERROR_OUT_OF_MEMORY`); no full 1536 output parity is recorded.
 - **TRELLIS.2 remesh branch:** the remesher is a direct port of the official CuMesh
   narrow-band dual-contouring algorithm (`geometry/remesh_dc.rs`) and is enabled by
   default, matching the shipped entry points; `--no-remesh` / `remesh = false` restores
   the previous cleanup chain. The default decodes on fresh topology, so mesh vertex/face
   counts differ from the pre-remesh pipeline by design.
-- **TRELLIS.2 approximations:** meshopt simplification/cleanup vs cumesh; xatlas vs
-  cumesh unwrap; TELEA-approximation inpaint vs `cv2.inpaint`; synthesized occupancy
-  guides vs upstream sparse caches. The narrow-band remesh itself matches the official
-  CuMesh goldens; post-remesh simplification does not.
+- **TRELLIS.2 approximations:** meshopt simplification/cleanup vs cumesh; xatlas
+  parameterization vs cumesh unwrap (normal-cone pre-clustering, per-cluster AddMesh and
+  single stock pack mirror `uv_bake.cpp`); TELEA-approximation inpaint vs `cv2.inpaint`;
+  synthesized occupancy guides vs upstream sparse caches. The narrow-band remesh itself
+  matches the official CuMesh goldens; post-remesh simplification does not.
 - **TRELLIS.2 backend throughput:** one sampler step on q8\_0 (512, geometry only) takes
   22.0 s on CUDA, 55.9 s on Vulkan and 97.6 s on WGPU. Vulkan's residual gap is WDDM
   submission/fence latency: the shape VAE and DiTs issue tens of thousands of small
@@ -1369,12 +1387,12 @@ Also touched: `crates/lux3d-core/tests/vggt_export.rs` (fixture gains empty `pos
   arrays that Naga placed in local memory. Together with the 256 MiB large-allocation
   flush threshold and deduplicated retained-byte accounting this cut the 1-step run from
   348 s to 98 s. Remaining WGPU cost is split between the WDDM per-pass latency (~7 ms
-  per compute pass) and the exact-F32 DiT path: CUDA runs q8 GEMMs on int8 kernels while
-  WGPU dequantizes packed weights once at load and multiplies dense F32 (stages are
-  loaded/dropped sequentially; `LUX3D_WGPU_DEQUANT_WEIGHTS=0` restores packed weights,
-  including the K-quant Q8K dispatch limit). Reduced-precision coop-matrix is not used
-  for TRELLIS.2 because its O-Voxel occupancy is discrete and f16/TF32 drift changes the
-  exported topology.
+  per compute pass) and dense DiT math: CUDA runs packed q8 GEMMs on int8 kernels while
+  WGPU dequantizes packed weights once at load to dense F16 with the F16 stage builder
+  (an F32 stage builder yields dense F32; stages are loaded/dropped sequentially;
+  `LUX3D_WGPU_DEQUANT_WEIGHTS=0` restores packed weights, including the K-quant Q8K
+  dispatch limit). Reduced-precision coop-matrix is not used for TRELLIS.2 because its
+  O-Voxel occupancy is discrete and f16/TF32 drift changes the exported topology.
 - **VGGT tracking:** stage A uses DINOv2-reg query-frame ranking plus the official
   ALIKED-n16 + SuperPoint query extractors (weight-free FPS is the `--track-keypoints
   fps` opt-out), confidence gate and query-frame rotation. The official fine tracker
@@ -1429,6 +1447,9 @@ Also touched: `crates/lux3d-core/tests/vggt_export.rs` (fixture gains empty `pos
 - **Quantization:** TRELLIS.2 DiT-only GGUF policy is unchanged; the texturing-only
   `shape_enc` checkpoint is outside the canonical package. Standalone builds embed it
   with `--merge-source`, stored at the fallback dtype (F16), never block-quantized.
+  Sharded TRELLIS.2 packages (`weights quantize trellis2 --shards`) place it in shard 4
+  (`texture-mesh` role), also F16; without a merge source they write three shards
+  (`split.count = 3`) and `--texture-mesh` reports a missing shard.
 
 ---
 

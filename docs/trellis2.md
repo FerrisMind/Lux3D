@@ -129,9 +129,15 @@ upstream `to_glb` UV unwrap and PBR bake:
   xatlas unwrap. Both fall back to the vertex-color mesh.
 - `.obj`/`.ply`/`.stl` outputs never embed textures.
 
-The xatlas unwrap and bake run on the CPU: measured ~42 s unwrap + ~9 s bake for
-an 80k-triangle sphere at 2048 (release build, this tree), scaling with
-`--texture-size` squared.
+The xatlas unwrap and PBR bake run on the CPU. The unwrap welds duplicate
+positions, merges faces into the reference normal-cone clusters
+(`geometry/normal_cones.rs`: threshold `1.5707963`, area `0.1`, perimeter
+`1e-4`, 256-round cap), sends each chartable cluster to xatlas as its own mesh,
+and packs all charts once (`geometry/uv_atlas.rs`). The parameterization itself
+remains stock xatlas (`max_iterations = 1`, no `smooth_strength` mapping).
+Measured on the full 512 output (987,068 faces): **18.4 s unwrap + 27.9 s PBR
+bake at 4096**; bake cost scales with `--texture-size` squared and both scale
+with face/chart count.
 
 Uncovered atlas texels are filled with a TELEA-approximation inpaint (iterative
 nearest-valid onion-peel), not the reference `cv2.inpaint`. The run prints
@@ -143,8 +149,32 @@ The mesh stays the O-Voxel dual-grid surface, and the `<stem>.pbrvox.bin` +
 
 ## Memory behavior
 
-- Weight stages load sequentially: ~7.8 GiB measured peak on `1024_cascade`
-  with the texture stages resident.
+- Weight stages load sequentially. On an RTX 3060 12 GiB the canonical 512
+  pipeline (12 steps, official `T.png`) measured **3914 MiB (3.82 GiB) peak**
+  for geometry-only (131 s wall), **3882 MiB (3.79 GiB)** with `--texture true
+  --no-texture-export` (165 s), and **4042 MiB (3.95 GiB)** for the full 4096
+  textured GLB export (217 s).
+- Dense DiT stages (`ss_flow`, `shape_dit_512/1024`, `tex_dit_512/1024`) load
+  F16 weights on every supported GPU backend (CUDA/Vulkan/WGPU) and run native
+  F16 block math on CUDA, Vulkan `shaderFloat16`, and WGPU `SHADER_F16`;
+  adapters without native F16
+  keep F16 weight storage and use the F32 block-math fallback (`DenseF16`
+  per-layer casts). `LUX3D_TRELLIS2_F16_BLOCK=0/1` overrides the gate.
+- The sparse shape/texture VAE decoders mirror upstream mixed precision:
+  `from_latent`, `output_layer` and LayerNorm math stay F32 with F32 norm
+  parameters, while the ConvNeXt/C2S torso runs in F16 on backends with native
+  F16 math. CPU and no-F16 adapters keep the F32 torso. Large sparse-conv
+  rows, ConvNeXt MLPs and 2-D norm intermediates are row-chunked to bound
+  transient VRAM.
+- WGPU device-level peaks are much higher from allocator/staging reservation:
+  10.6 GiB canonical 2-step geometry and 11.0 GiB q8_0 2-step geometry on
+  RTX 3060. WGPU on an 8 GiB RX 570 recorded OOM at 512 sampling (fallback
+  path); Vulkan on the
+  same 8 GiB RX 570 completed 2-step 512 geometry (195 s wall, finite mesh;
+  NVML peak is NVIDIA-only); Vulkan measured 4.24 GiB canonical and 4.78 GiB
+  q8_0 for 2-step geometry on RTX 3060.
+- Sharded GGUF packages keep the same per-stage load/drop behavior; each stage
+  opens the shard holding its tensor prefixes.
 - CPU inference works but is slow.
 - `--no-low-vram` maps to the upstream `low_vram=False` mode: every loaded stage
   stays resident on the device (one up-front load set, no per-stage drop).
@@ -155,9 +185,73 @@ The mesh stays the O-Voxel dual-grid surface, and the `<stem>.pbrvox.bin` +
 ## Model resolution
 
 Auto-download from `oxide-lab/TRELLIS.2-4B` is reserved but not yet published,
-so pass an explicit `--model-path` (canonical package or raw checkpoint
-directory). The server loads the canonical package only; the raw
-`microsoft/TRELLIS.2-4B` checkpoint directory is a CLI-only loader.
+so pass an explicit `--model-path`. Accepted forms:
+
+- a canonical safetensors package directory (`model.safetensors`,
+  `resolved_config.json`, `manifest.json`, `checksums.json`);
+- the raw `microsoft/TRELLIS.2-4B` checkpoint directory (CLI-only loader);
+- a single-file standalone `model.gguf` directory, or the `.gguf` file directly;
+- a sharded GGUF package directory, or its first split file directly.
+
+The server loads the canonical package only; the raw checkpoint directory is a
+CLI-only loader.
+
+### Sharded GGUF packages
+
+`weights quantize trellis2 --shards --output <prefix>` writes llama.cpp-style
+split files `<prefix>-00001-of-0000N.gguf`. The shards are additive, so a 512
+image-to-3D install only needs the base shard plus shard 2:
+
+| Shard | Role | Required | Prefixes | F16 size | q8_0 size | q4_k size | Unlocks |
+|---|---|---|---|---|---|---|---|
+| 1 | `base` | yes | `image_cond`, `ss_flow`, `ss_dec`, `shape_dec`, `tex_dec` | 4.88 GiB | 3.75 GiB | 3.15 GiB | shared stages for every pipeline |
+| 2 | `512` | no | `shape_dit_512`, `tex_dit_512` | 4.81 GiB | 2.56 GiB | 1.36 GiB | `512`, `1024_cascade`, `1536_cascade` |
+| 3 | `resolutions-1024-1536` | no | `shape_dit_1024`, `tex_dit_1024` | 4.81 GiB | 2.56 GiB | 1.36 GiB | `1024`, `1024_cascade`, `1536_cascade` |
+| 4 | `texture-mesh` | no | `shape_enc` | 0.66 GiB | 0.66 GiB | 0.66 GiB | `--texture-mesh` |
+
+- `1536_cascade` has no separate checkpoint and reuses the 1024 DiTs.
+- `512` needs the base shard plus shard 2 (`512`).
+- `1024` needs the base shard plus shard 3 (`resolutions-1024-1536`) and does
+  not load shard 2.
+- `1024_cascade` and `1536_cascade` need the base shard plus shards 2 and 3.
+- `--texture-mesh` at 512 needs the base shard, shard 2 (`512`), and shard 4
+  (`texture-mesh`); at 1024/1536 it needs the base shard, shard 3
+  (`resolutions-1024-1536`), and shard 4. An
+  `external/shape_enc/model.safetensors` sidecar beside the package satisfies
+  the encoder requirement without shard 4.
+- Without a `shape_enc` merge source the package has three shards (splits
+  0-2, `split.count = 3`); `--texture-mesh` then fails with a clear
+  missing-shard error naming `-00004-of-00004.gguf`.
+
+Loader resolution:
+
+- A directory containing `model.gguf` keeps the legacy single-file behavior;
+  otherwise the loader picks the unique `*-00001-of-*.gguf` first split in the
+  directory (ambiguity is an error). Passing the first split file explicitly
+  also works.
+- Passing shard 2, 3, or 4 directly is an error instructing the caller to open
+  the first split.
+- Sibling shards are discovered from the first split's prefix and
+  `split.count`. Missing optional shards are allowed until a requested feature
+  needs them; missing required shards are an error.
+- The run fails fast before preprocessing when the selected pipeline needs a
+  missing shard: `512` needs shard 2 (`512`); `1024` needs shard 3
+  (`resolutions-1024-1536`); `1024_cascade` and `1536_cascade` need shards 2
+  and 3; `--texture-mesh` needs shard 4 plus shard 2 at 512 or shard 3 at
+  1024/1536 (shard 4 is skipped when an `external/shape_enc` sidecar exists).
+- Legacy monolithic `model.gguf` and canonical safetensors packages load
+  unchanged.
+
+Each shard carries `split.no` (U16, 0-based), `split.count` (U16), and
+`split.tensors.count` (I32, total across the set), plus `lux3d.shard.role`,
+`lux3d.shard.optional`, and `lux3d.shard.prefixes`; shard 1 also carries the
+model metadata and the `lux3d.shard_plan` JSON describing all four shard
+roles. See [weights.md](weights.md) for the quantization CLI, metadata, and
+policy. That section also records the real-weight verification: exact tensor
+bytes vs monolithic for F16/q8_0/q6_k/q5_k/q4_k, same-seed 512 and
+texture-mesh 512 runtime parity across all five dtypes, F16 1024 and
+1024_cascade parity, quantized 1024_cascade parity for q8_0/q4_k, and
+`1536_cascade` partial (OOM on 12 GiB at shape VAE decode).
 
 ## Texturing an existing mesh
 
@@ -184,11 +278,14 @@ image (upstream `Trellis2TexturingPipeline`) instead of running image-to-3D.
 - The CLI `--texture-mesh` path and the HTTP texturing job pass the imported
   mesh's per-corner UVs through: an input that carries UVs keeps them (no
   xatlas), while a mesh without UVs still unwraps.
-- Cleanup/decimation/remeshing are not run (UV seams duplicate vertices and
-  zero-area faces are dropped).
-- UV charting welds duplicate-position vertices first, so topology-repair vertex
-  splits do not multiply chart count; chart count tracks connected surface
-  components.
+- Cleanup/decimation/remeshing are not run (UV seams duplicate vertices; faces
+  xatlas cannot parameterize are kept at their original positions with
+  collapsed UVs).
+- UV charting welds duplicate-position vertices first, then merges faces into
+  the reference normal-cone clusters (`pi/2` threshold, 256-round cap) before
+  xatlas charts each chartable cluster. Cluster order is deterministic; faces
+  xatlas cannot parameterize are kept at their original positions with
+  collapsed UVs.
 
 ### Inputs and outputs
 
@@ -232,19 +329,25 @@ The shape encoder is resolved from the first available source:
 3. `shape_enc.*` keys in a merged safetensors package.
 4. `shape_enc.*` tensors embedded in a standalone GGUF by
    `weights quantize --merge-source`.
+5. Shard 4 (`texture-mesh` role, `shape_enc` prefix) of a sharded TRELLIS.2
+   GGUF package.
 
 The raw `TRELLIS.2-4B` directory, a canonical `model.gguf` + external
-encoder/`external/dinov3` layout, and a self-contained standalone TRELLIS.2 GGUF
-all work.
+encoder/`external/dinov3` layout, a self-contained standalone TRELLIS.2 GGUF,
+and a sharded TRELLIS.2 GGUF package with shard 4 all work. Texturing at 512
+with a sharded package needs shard 2 (`tex_dit_512`); at 1024 or 1536 it needs
+shard 3 (`tex_dit_1024`).
 
 ### Quantized texturing smoke test
 
-Quantized Q8_0 texturing was smoke-tested on CUDA with
-`--texture-resolution 512 --texture-size 512` on the Q8 512 shape output
-(507,540 vertices / 1,000,200 faces):
+An early quantized Q8_0 texturing smoke (before normal-cone pre-clustering)
+ran on CUDA with `--texture-resolution 512 --texture-size 512` on the Q8 512
+shape output (507,540 vertices / 1,000,200 faces):
 
-- 3,241 charts, 2 atlases, 110,789 valid texels.
-- 30 MB PBR GLB with base-color and metallic-roughness PNGs.
+- 3,241 charts, 2 atlases, 110,789 valid texels (historical pre-precluster
+  counts).
+- 30 MB PBR GLB with base-color and metallic-roughness PNGs. Current
+  full-512 precluster counts are in [Texture baking](#texture-baking-and-glb-export).
 
 ## Licensing
 

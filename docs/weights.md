@@ -39,12 +39,14 @@ python -I tools/python_baseline/normalize_weights.py --family rmbg2 `
 TRELLIS.2 normalization packs the flat `microsoft/TRELLIS.2-4B` layout (seven
 `ckpts/*.json` + `*.safetensors` checkpoint pairs, the external `ss_dec` sparse
 structure decoder, and the DINOv3 config/model files) into the canonical package
-layout that `Trellis2Pipeline::load` and the server expect. The texturing-only shape encoder is not packed into
-the merged canonical weight file. `--texture-mesh` loads it from the raw
+layout that `Trellis2Pipeline::load` and the server expect. The texturing-only
+shape encoder is not packed into the merged canonical weight file.
+`--texture-mesh` loads it from the raw
 `ckpts/shape_enc_next_dc_f16c32_fp16.safetensors`, from
-`external/shape_enc/model.safetensors` beside a canonical `model.gguf`, or
-from `shape_enc.*` tensors embedded in a standalone GGUF with
-`weights quantize --merge-source` (see [TRELLIS.2](trellis2.md)).
+`external/shape_enc/model.safetensors` beside a canonical/GGUF package, from
+`shape_enc.*` tensors embedded in a standalone GGUF with
+`weights quantize --merge-source`, or from shard 4 (`texture-mesh` role) of a
+sharded TRELLIS.2 GGUF package (see [TRELLIS.2](trellis2.md)).
 
 ## Quantize weights to GGUF
 
@@ -104,6 +106,17 @@ cargo run -p lux3d-cli -- weights quantize trellis2 `
   --output trellis2-q8_0.gguf --dtype q8_0 --fallback-dtype f16 `
   --prefix ss_flow. --prefix shape_dit_512. --prefix shape_dit_1024. `
   --prefix tex_dit_512. --prefix tex_dit_1024. `
+  --merge-source <raw-TRELLIS.2-4B-dir>/ckpts/shape_enc_next_dc_f16c32_fp16.safetensors `
+  --merge-prefix shape_enc
+
+# TRELLIS.2 sharded GGUF package (opt-in `--shards`): `--output` is a file
+# prefix; the writer emits `<prefix>-00001-of-0000N.gguf` and siblings. The
+# DiT-only quantization default applies without `--prefix`; F16 baseline uses
+# `--dtype f16 --fallback-dtype f16`. See the shard plan below.
+cargo run -p lux3d-cli -- weights quantize trellis2 --shards `
+  --source <canonical-trellis2-dir>/model.safetensors `
+  --output <gguf-trellis2-shards-dir>/trellis2-q8_0 `
+  --dtype q8_0 --fallback-dtype f16 `
   --merge-source <raw-TRELLIS.2-4B-dir>/ckpts/shape_enc_next_dc_f16c32_fp16.safetensors `
   --merge-prefix shape_enc
 
@@ -197,6 +210,94 @@ without an embedded config (no sibling `resolved_config.json` at conversion
 time) can still sit next to a full canonical package, but is rejected as a
 standalone package.
 
+### Sharded TRELLIS.2 GGUF packages
+
+`--shards` is opt-in and TRELLIS.2-only. Without it, `weights quantize` writes
+the single `model.gguf` described above. With `--shards`, `--output` is a file
+prefix and the writer emits llama.cpp-style split files
+`<prefix>-00001-of-0000N.gguf` (for example
+`trellis2-q8_0-00001-of-00004.gguf`). `--shards` is rejected for non-TRELLIS.2
+families, auxiliary packages (`--aux-family`), scribble (`--scribble`), and
+standalone (`--standalone`) builds.
+
+Shards are assigned by top-level canonical tensor prefix; the same four-split
+plan is used for every dtype:
+
+| Shard | Role | Required | Prefixes | F16 size | q8_0 size | q4_k size | Unlocks |
+|---|---|---|---|---|---|---|---|
+| 1 | `base` | yes | `image_cond`, `ss_flow`, `ss_dec`, `shape_dec`, `tex_dec` | 4.88 GiB | 3.75 GiB | 3.15 GiB | shared stages for every pipeline |
+| 2 | `512` | no | `shape_dit_512`, `tex_dit_512` | 4.81 GiB | 2.56 GiB | 1.36 GiB | `512`, `1024_cascade`, `1536_cascade` |
+| 3 | `resolutions-1024-1536` | no | `shape_dit_1024`, `tex_dit_1024` | 4.81 GiB | 2.56 GiB | 1.36 GiB | `1024`, `1024_cascade`, `1536_cascade` |
+| 4 | `texture-mesh` | no | `shape_enc` | 0.66 GiB | 0.66 GiB | 0.66 GiB | `--texture-mesh` |
+
+Total package sizes: F16 15.16 GiB, q8_0 9.53 GiB, q6_k 8.07 GiB, q5_k
+7.27 GiB, q4_k 6.52 GiB.
+
+- `1536_cascade` has no separate checkpoint and reuses the 1024 DiTs.
+- `512` needs the base shard plus shard 2 (`512`).
+- `1024` needs the base shard plus shard 3 (`resolutions-1024-1536`) and does
+  not load shard 2.
+- `1024_cascade` and `1536_cascade` need the base shard plus shards 2 and 3.
+- `--texture-mesh` at 512 needs the base shard, shard 2 (`512`), and shard 4
+  (`texture-mesh`); at 1024/1536 it needs the base shard, shard 3
+  (`resolutions-1024-1536`), and shard 4. An
+  `external/shape_enc/model.safetensors` sidecar beside the package satisfies
+  the encoder requirement without shard 4.
+- Without a `shape_enc` merge source the writer emits three shards (splits
+  0-2, `split.count = 3`); the plan JSON still describes all four shard specs,
+  and `--texture-mesh` reports the missing `-00004-of-00004.gguf` shard.
+- Re-running `--shards` with a different split count into the same output
+  prefix is rejected if stale `<prefix>-*` shard files from the old count
+  remain; remove them or use a clean output prefix (the writer does not delete
+  files).
+- Quantization policy matches the single-file build: sharded TRELLIS.2
+  defaults to DiT-only rank-2 `*.weight` tensors under `ss_flow`,
+  `shape_dit_512`, `shape_dit_1024`, `tex_dit_512`, `tex_dit_1024`; decoders,
+  DINOv3 (`image_cond`) and `shape_enc` stay at `--fallback-dtype` (F16). An
+  explicit `--prefix` overrides the default set. With
+  `--dtype f16 --fallback-dtype f16` every tensor is stored F16.
+- Every tensor must belong to a known shard prefix; unknown prefixes and
+  missing required shard groups are errors. The quantize report lists each
+  written shard with its tensor count, quantized/fallback counts, dtype, size,
+  and role.
+
+Every shard carries the llama.cpp split metadata `split.no` (U16, 0-based),
+`split.count` (U16), and `split.tensors.count` (I32, total across the full
+set), plus `lux3d.shard.role`, `lux3d.shard.optional`, and
+`lux3d.shard.prefixes`. Shard 1 additionally carries the model metadata
+(`general.architecture`, `lux3d.family`, `lux3d.quantization`, `lux3d.dtype`,
+`lux3d.fallback_dtype`, `lux3d.tensor_count`, `lux3d.resolved_config` when a
+sibling exists) and the `lux3d.shard_plan` JSON describing all four shard
+roles; shards 2+ carry only split/shard metadata. The writer does not emit
+`general.alignment`.
+
+Real-weight verification against the monolithic `trellis2-<dtype>.gguf`
+packages (RTX 3060 12 GiB, CUDA; official TRELLIS.2 assets):
+
+- F16, q8_0, q6_k, q5_k, and q4_k 4-shard packages each contain 4549 tensors
+  split as 1705 / 1280 / 1280 / 284 across splits 0-3. Tensor names, shapes,
+  dtypes, and raw tensor bytes match the monolithic package exactly (0
+  mismatches) for every dtype.
+- Same-seed runtime parity: F16 `512` (base+512), `1024` (base+1024), and
+  `1024_cascade` (base+512+1024) produced exact latent NPZ arrays and OBJ
+  vertices/faces vs monolithic; F16 `--texture-mesh` 512
+  (base+512+texture-mesh) produced an identical GLB SHA-256.
+- Quantized runtime parity: q8_0, q6_k, q5_k, and q4_k `512` runs
+  (base+512) produced exact NPZ/OBJ vs monolithic; `--texture-mesh` 512
+  (base+512+texture-mesh) produced identical GLB SHA-256 vs monolithic for all
+  four dtypes; `1024_cascade` (base+512+1024) produced exact NPZ/OBJ vs
+  monolithic for q8_0 and q4_k.
+- `1536_cascade` is partial on 12 GiB: the monolithic F16 run failed at shape
+  VAE decode with
+  `Trellis2 shape VAE decode failed: DriverError(CUDA_ERROR_OUT_OF_MEMORY, "out of memory")`
+  after ~18 minutes; no sharded 1536 output was produced.
+- Fail-fast checks before preprocessing: `1024` on base+512 names the missing
+  `resolutions-1024-1536` shard (`-00003-of-00004.gguf`); `1024_cascade` on
+  base+1024 names the missing `512` shard (`-00002-of-00004.gguf`);
+  `--texture-mesh` on base+512+1024 names the missing `texture-mesh` shard
+  (`-00004-of-00004.gguf`); passing a non-first split directly tells the caller
+  to open the first split.
+
 Measured on the bundled canonical packages (`RTX 3060 12 GiB`; TripoSG
 `--steps 2 --num-tokens 1024 --flash-octree-depth 5`, VGGT/Pi3/Pi3X 3 frames,
 TripoSR 1 image at `--mc-resolution 256`):
@@ -255,10 +356,13 @@ TRELLIS.2-4B quantization is DiT-only by policy: the five flow transformers
 (`ss_flow`, `shape_dit_512/1024`, `tex_dit_512/1024`) load linears through the
 `QMatMul` path, while DINOv3 (`image_cond`), the sparse VAE decoders and the
 dense structure decoder read dense tensors (3D conv kernels, norms), so those
-stages stay F16 in every variant. Standalone builds pass the raw
+stages stay F16 in every variant. The TRELLIS.2 rows above are single-file
+standalone packages; sharded packages use the same policy and split the same
+tensors across the shard plan. Standalone and sharded builds pass the raw
 `ckpts/shape_enc_next_dc_f16c32_fp16.safetensors` stage through
 `--merge-source ... --merge-prefix shape_enc`; it is stored F16 (its 3D
-convolution kernels flattened) and makes `--texture-mesh` self-contained.
+convolution kernels flattened), lives in shard 4 for sharded packages, and
+makes `--texture-mesh` self-contained.
 Candle's GGUF container caps tensor rank at four, so the 3D convolution
 kernels are stored flattened and reshaped by the loader. The K-quants skip
 four `input_layer` matrices whose row length does not divide into 256-wide
@@ -358,9 +462,11 @@ python scripts/eval_quantization.py triposr --binary target/release/lux3d-cli.ex
   --source <input-image> --device cuda --output-dir out/eval-triposr `
   --mc-resolution 256 --mc-threshold 25.0
 
-# TRELLIS.2 (variants are standalone .gguf files, not directories)
+# TRELLIS.2 (variants are standalone .gguf files or sharded package
+# directories; pass the directory containing the `-00001-of-*` first split)
 python scripts/eval_quantization.py trellis2 --binary target/release/lux3d-cli.exe `
   --reference <canonical-trellis2-dir> --variant q8_0=trellis2-q8_0.gguf `
+  --variant q4_k=<gguf-trellis2-shards-dir> `
   --source <input-image> --device cuda --output-dir out/eval-trellis2 -- `
   --pipeline-type 512 --steps 12 --texture false --seed 42
 
@@ -498,9 +604,10 @@ occupancies — voxel IoU measures that topology drift, not positional error:
 Quantized DiT linears are also faster than F32: Q8_0 and below run the 12-step
 512 pipeline in ~96–101 s versus 135 s for F32 and 143 s for F16, because
 `QMatMul` kernels skip the F32 dequantize pass. (WGPU is the exception: its
-packed q8 matmul shader is ~10x slower than the dense f32 GEMM, so Lux3D
-dequantizes q8 weights once at load on WGPU; `LUX3D_WGPU_DEQUANT_WEIGHTS=0`
-restores the packed path. See the backend coverage note below.) Q8_0/Q6_K are
+packed q8 matmul shader is ~10x slower than the dense GEMM, so Lux3D
+dequantizes q8 weights once at load on WGPU — dense F16 for the F16 DiT stage
+builder, dense F32 otherwise; `LUX3D_WGPU_DEQUANT_WEIGHTS=0` restores the
+packed path. See the backend coverage note below.) Q8_0/Q6_K are
 the production choices (F@1% ≥ 0.98, normals ≥ 0.90); Q5_K/Q4_K are
 preview-grade. The `1024_cascade` path was verified end-to-end with Q4_K
 quantized weights (2-step run with texture: SS DiT, shape DiTs at 512/1024 and
@@ -508,8 +615,19 @@ texture DiT all load through `QMatMul` and decode).
 
 Backend coverage with real weights (same input, seed 42): the geometry-only
 512 run passes on CPU, CUDA, Vulkan and WGPU; the full `1024_cascade` run with
-texture passes on CUDA in 438 s with a **7.8 GiB peak** on a 12 GiB RTX 3060.
-F16 and Q8_0 GGUF variants run on all four testable backends. K-quants
+texture passes on CUDA. On the fixed build, the canonical 512 pipeline
+(12 steps, official `T.png`) measured 3914 MiB (3.82 GiB) peak for
+geometry-only (131 s wall), 3882 MiB (3.79 GiB) for textured output with
+`--no-texture-export` (165 s), and 4042 MiB (3.95 GiB) for the full 4096
+textured GLB export (217 s) on a 12 GiB RTX 3060. Dense DiT stages load F16 on
+GPU and use native F16 block math on CUDA, Vulkan `shaderFloat16`, and WGPU
+`SHADER_F16`; adapters without native F16 keep F16 weight storage with F32
+block-math fallback. The sparse VAE decoders use the same gate for their
+ConvNeXt/C2S torso (F32 heads/norms, row-chunked intermediates). WGPU
+device-level peaks are higher from allocator/staging reservation (10.6 GiB
+canonical / 11.0 GiB q8_0, 2-step geometry on RTX 3060), and the 8 GiB RX 570
+WGPU path OOMs at 512 sampling. F16 and Q8_0 GGUF variants run on all four
+testable backends. K-quants
 (Q4_K/Q5_K/Q6_K) run on CPU, CUDA and Vulkan but fail on WGPU at this model
 size because candle's WGPU Q8K activation-roundtrip dispatch exceeds the
 65,535-workgroup limit for the 8,192-wide MLP; that limit applies to the packed
@@ -521,14 +639,18 @@ Lux3D-side workaround for candle's unclamped `index_select` dispatch above
 runtime splits those gathers into limit-sized chunks, after which Vulkan
 matches CPU/CUDA geometry and is run-to-run deterministic.
 
-Measured q8_0 512 geometry-only wall time (RTX 3060 12 GiB, release CLI, one
-sampler step): CUDA 22.0 s, Vulkan 55.9 s, WGPU 97.6 s (down from 97 / 129 /
-303 s). WGPU now routes ragged F16 sparse-VAE GEMMs through the register-tiled
+Measured q8_0 512 geometry-only wall time (RTX 3060 12 GiB, rebuilt release
+CLI, 2-step standalone package): CUDA 38 s / 3596 MiB peak, Vulkan 51 s /
+4890 MiB peak, WGPU 130 s / 11,286 MiB device-level peak (finite outputs on
+all three). Earlier 1-step timings were CUDA 22.0 s, Vulkan 55.9 s, WGPU
+97.6 s. WGPU now routes ragged F16 sparse-VAE GEMMs through the register-tiled
 kernel and keeps its GEMM accumulators in registers (Naga had lowered the
 dynamically indexed arrays to local memory), and its 256 MiB large-allocation
 flush threshold lets normal intermediates batch. The remaining WGPU cost is
-~7 ms of WDDM latency per compute pass plus the exact-F32 DiT path (CUDA runs
-q8 GEMMs on int8 kernels). The remaining Vulkan gap is candle-side
+~7 ms of WDDM latency per compute pass plus dense DiT math (CUDA runs packed
+q8 GEMMs on int8 kernels; WGPU dequantizes packed weights once at load to
+dense F16 for the F16 stage builder by default; `LUX3D_WGPU_DEQUANT_WEIGHTS=0`
+keeps them packed). The remaining Vulkan gap is candle-side
 submission/drain latency: sparse VAE and DiT issue tens of thousands of small
 dispatches and blocking drains account for ~32 s while GPU kernels sum to a few
 seconds; larger batches/budgets and disabled drains all regressed. The Vulkan
