@@ -28,15 +28,29 @@
 //! - Attention: full SDPA, scale `1/sqrt(head_dim)`, output projection
 //!   biased.
 //!
-//! All compute is F32 (locked decision 3); weights are cast to F32 by the
-//! VarBuilder at access time.
+//! Compute runs in F32 by default; dense DiT stages loaded on GPU (CUDA,
+//! Vulkan, WGPU) keep weights in F16 to halve weight/activation VRAM. Native
+//! F16 block math is used when the device exposes it (CUDA, Vulkan
+//! `shaderFloat16`, WGPU `SHADER_F16`); otherwise the block runs in F32 while
+//! each linear still keeps F16 weight storage and casts per layer. Ops that
+//! need extra precision (q/k RMS norm, LayerNorm) compute internally in F32
+//! and cast back to the activation dtype, matching the reference's
+//! `x.float()` norms while keeping the matrix math in the weight dtype.
 
-use candle_core::{D, DType, Result as CandleResult, Tensor};
-use candle_nn::{LayerNorm, Module, layer_norm};
+use candle_core::{DType, Result as CandleResult, Tensor, D};
 
 use super::attention_math::exact_query_chunked_sdpa;
-use super::nn_blocks::{Linear, linear};
+use super::nn_blocks::{linear, Linear};
 use crate::weights::VarBuilder;
+
+/// Clone `xs` when it already has `dtype`, otherwise cast it.
+fn cast_like(xs: &Tensor, dtype: DType) -> CandleResult<Tensor> {
+    if xs.dtype() == dtype {
+        Ok(xs.clone())
+    } else {
+        xs.to_dtype(dtype)
+    }
+}
 
 /// Default self-attention query chunk for the 4096-token dense SS DiT
 /// (`LUX3D_TRELLIS2_ATTN_CHUNK` override). Bounds the [heads, q, k] scores
@@ -147,11 +161,12 @@ impl Trellis2Rope3d {
             );
         }
         // Split the last dim into interleaved (re, im) pairs.
+        let dtype = x.dtype();
         let pairs = x.reshape((batch, tokens, heads, half, 2))?;
         let re = pairs.narrow(4, 0, 1)?.squeeze(4)?;
         let im = pairs.narrow(4, 1, 1)?.squeeze(4)?;
-        let cos = cos.reshape((1, tokens, 1, half))?;
-        let sin = sin.reshape((1, tokens, 1, half))?;
+        let cos = cast_like(cos, dtype)?.reshape((1, tokens, 1, half))?;
+        let sin = cast_like(sin, dtype)?.reshape((1, tokens, 1, half))?;
         let out_re = re.broadcast_mul(&cos)?.sub(&im.broadcast_mul(&sin)?)?;
         let out_im = re.broadcast_mul(&sin)?.add(&im.broadcast_mul(&cos)?)?;
         // Interleave back: complex view_as_real -> flat last dim.
@@ -226,14 +241,22 @@ impl Trellis2TimestepEmbedder {
     /// Scalar flow time already scaled by the sampler (`1000 * t`).
     /// Returns `[1, hidden_size]` on the embedder's device.
     pub fn forward(&self, t_model: f32) -> CandleResult<Tensor> {
+        self.forward_with_dtype(t_model, self.fc1.dtype())
+    }
+
+    /// [`Self::forward`] targeting an explicit activation dtype. The
+    /// sinusoidal table is always computed in F32 and cast at the MLP input
+    /// boundary.
+    pub(crate) fn forward_with_dtype(&self, t_model: f32, dtype: DType) -> CandleResult<Tensor> {
         let device = self
             .fc1
             .bias()
             .map(|bias| bias.device().clone())
             .unwrap_or(candle_core::Device::Cpu);
         let table = timestep_embedding(t_model, self.frequency_embedding_size, &device)?;
-        let table = table.unsqueeze(0)?;
-        self.fc2.forward(&self.fc1.forward(&table)?.silu()?)
+        let table = cast_like(&table, dtype)?.unsqueeze(0)?;
+        let hidden = cast_like(&self.fc1.forward(&table)?.silu()?, dtype)?;
+        cast_like(&self.fc2.forward(&hidden)?, dtype)
     }
 }
 
@@ -276,13 +299,81 @@ pub fn chunk_modulation(mod_vec: &Tensor) -> CandleResult<[Tensor; 6]> {
     ])
 }
 
+/// Largest rank-2 tensor normalized in one dispatch. Larger activations are
+/// processed in row chunks so the F32 mean/centered/variance/result
+/// temporaries stay bounded during the VAE decode (~1.9M x 64 final norm).
+const LAYER_NORM_CHUNK_ELEMS: usize = 1 << 25;
+
 /// Non-affine `F.layer_norm(x, (C,), eps)` over the last dim.
+///
+/// Non-F32 activations compute in F32 internally and cast the result back to
+/// the activation dtype, matching the reference `LayerNorm32`.
 pub(crate) fn layer_norm_no_affine(xs: &Tensor, eps: f64) -> CandleResult<Tensor> {
+    let dtype = xs.dtype();
+    if xs.rank() == 2 && xs.elem_count() > LAYER_NORM_CHUNK_ELEMS {
+        let (rows, cols) = xs.dims2()?;
+        let chunk_rows = (LAYER_NORM_CHUNK_ELEMS / cols.max(1)).max(1);
+        let mut chunks = Vec::with_capacity(rows.div_ceil(chunk_rows));
+        let mut start = 0usize;
+        while start < rows {
+            let len = (rows - start).min(chunk_rows);
+            let x = xs.narrow(0, start, len)?;
+            let x_f32 = if dtype == DType::F32 {
+                x
+            } else {
+                x.to_dtype(DType::F32)?
+            };
+            let out = layer_norm_no_affine_f32(&x_f32, eps)?;
+            let out = if dtype == DType::F32 {
+                out
+            } else {
+                out.to_dtype(dtype)?
+            };
+            chunks.push(out);
+            start += len;
+        }
+        let refs: Vec<&Tensor> = chunks.iter().collect();
+        return Tensor::cat(&refs, 0);
+    }
+    if dtype == DType::F32 {
+        layer_norm_no_affine_f32(xs, eps)
+    } else {
+        let xs_f32 = xs.to_dtype(DType::F32)?;
+        layer_norm_no_affine_f32(&xs_f32, eps)?.to_dtype(dtype)
+    }
+}
+
+fn layer_norm_no_affine_f32(xs: &Tensor, eps: f64) -> CandleResult<Tensor> {
     let mean = xs.mean_keepdim(D::Minus1)?;
     let centered = xs.broadcast_sub(&mean)?;
     let var = centered.sqr()?.mean_keepdim(D::Minus1)?;
     let denom = var.affine(1.0, eps)?.sqrt()?;
     centered.broadcast_div(&denom)
+}
+
+/// Affine `F.layer_norm(x, (C,), weight, bias, eps)` with F32-internal math
+/// (weights loaded as F32) and the result cast back to the activation dtype.
+pub(crate) fn layer_norm_affine(
+    xs: &Tensor,
+    weight: &Tensor,
+    bias: &Tensor,
+    eps: f64,
+) -> CandleResult<Tensor> {
+    let dtype = xs.dtype();
+    let xs_f32 = if dtype == DType::F32 {
+        xs.clone()
+    } else {
+        xs.to_dtype(DType::F32)?
+    };
+    let xs_f32 = xs_f32.contiguous()?;
+    let weight_f32 = cast_like(weight, DType::F32)?;
+    let bias_f32 = cast_like(bias, DType::F32)?;
+    let out = candle_nn::ops::layer_norm(&xs_f32, &weight_f32, &bias_f32, eps as f32)?;
+    if dtype == DType::F32 {
+        Ok(out)
+    } else {
+        out.to_dtype(dtype)
+    }
 }
 
 /// `MultiHeadRMSNorm`: `F.normalize(x.float(), dim=-1) * gamma *
@@ -301,21 +392,32 @@ impl Trellis2QkRmsNorm {
         })
     }
 
-    /// `x: [B, L, H, head_dim]` (already F32) -> normalized `[B, L, H,
-    /// head_dim]`.
+    /// `x: [B, L, H, head_dim]` -> normalized `[B, L, H, head_dim]` in the
+    /// input dtype (the normalization itself always runs in F32).
     pub fn forward(&self, xs: &Tensor) -> CandleResult<Tensor> {
-        let norm = xs
+        let dtype = xs.dtype();
+        let xs_f32 = if dtype == DType::F32 {
+            xs.clone()
+        } else {
+            xs.to_dtype(DType::F32)?
+        };
+        let norm = xs_f32
             .sqr()?
             .sum_keepdim(D::Minus1)?
             .sqrt()?
             .clamp(1e-12_f32, 1.0e30_f32)?;
-        let normalized = xs.broadcast_div(&norm)?;
+        let normalized = xs_f32.broadcast_div(&norm)?;
         let gamma = self
             .gamma
             .reshape((1, 1, self.gamma.dim(0)?, self.gamma.dim(1)?))?;
-        normalized
+        let out = normalized
             .broadcast_mul(&gamma)?
-            .affine(self.scale as f64, 0.0)
+            .affine(self.scale as f64, 0.0)?;
+        if dtype == DType::F32 {
+            Ok(out)
+        } else {
+            out.to_dtype(dtype)
+        }
     }
 }
 
@@ -566,7 +668,8 @@ impl Trellis2FeedForward {
 /// attention, plain (affine-norm) cross attention, adaLN FFN.
 #[derive(Debug)]
 pub struct Trellis2DenseBlock {
-    norm2: LayerNorm,
+    norm2_weight: Tensor,
+    norm2_bias: Tensor,
     self_attn: Trellis2SelfAttention,
     cross_attn: Trellis2CrossAttention,
     mlp: Trellis2FeedForward,
@@ -584,7 +687,10 @@ impl Trellis2DenseBlock {
         qk_rms_norm_cross: bool,
     ) -> CandleResult<Self> {
         Ok(Self {
-            norm2: layer_norm(channels, 1e-6, vb.pp("norm2"))?,
+            // LayerNorm32 computes internally in F32 regardless of the
+            // activation dtype the block runs in.
+            norm2_weight: load_f32(vb.pp("norm2"), channels, "weight")?,
+            norm2_bias: load_f32(vb.pp("norm2"), channels, "bias")?,
             self_attn: Trellis2SelfAttention::load(
                 vb.pp("self_attn"),
                 channels,
@@ -614,15 +720,15 @@ impl Trellis2DenseBlock {
         cos: &Tensor,
         sin: &Tensor,
     ) -> CandleResult<Tensor> {
-        let mod_vec = self.modulation.unsqueeze(0)?.broadcast_add(t_emb)?;
-        let [
-            shift_msa,
-            scale_msa,
-            gate_msa,
-            shift_mlp,
-            scale_mlp,
-            gate_mlp,
-        ] = chunk_modulation(&mod_vec)?;
+        // The activation dtype is the F16/weight dtype selected at load time;
+        // modulation params stay F32 and are narrowed to it at use.
+        let dtype = xs.dtype();
+        let t_emb = cast_like(t_emb, dtype)?;
+        let modulation = cast_like(&self.modulation, dtype)?;
+        let mod_vec = modulation.unsqueeze(0)?.broadcast_add(&t_emb)?;
+        let [shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp] =
+            chunk_modulation(&mod_vec)?;
+        let context = cast_like(context, dtype)?;
 
         let h = layer_norm_no_affine(xs, 1e-6)?;
         let h = h
@@ -632,8 +738,8 @@ impl Trellis2DenseBlock {
         let h = h.broadcast_mul(&gate_msa)?;
         let xs = xs.add(&h)?;
 
-        let h = self.norm2.forward(&xs)?;
-        let h = self.cross_attn.forward(&h, context)?;
+        let h = layer_norm_affine(&xs, &self.norm2_weight, &self.norm2_bias, 1e-6)?;
+        let h = self.cross_attn.forward(&h, &context)?;
         let xs = xs.add(&h)?;
 
         let h = layer_norm_no_affine(&xs, 1e-6)?;
@@ -690,15 +796,12 @@ impl Trellis2SparseBlock {
         sin: &Tensor,
     ) -> CandleResult<Tensor> {
         let xs = feats.unsqueeze(0)?; // [1, N, C]
-        let mod_vec = self.modulation.unsqueeze(0)?.broadcast_add(t_emb)?;
-        let [
-            shift_msa,
-            scale_msa,
-            gate_msa,
-            shift_mlp,
-            scale_mlp,
-            gate_mlp,
-        ] = chunk_modulation(&mod_vec)?;
+        let dtype = xs.dtype();
+        let t_emb = cast_like(t_emb, dtype)?;
+        let modulation = cast_like(&self.modulation, dtype)?;
+        let mod_vec = modulation.unsqueeze(0)?.broadcast_add(&t_emb)?;
+        let [shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp] =
+            chunk_modulation(&mod_vec)?;
 
         let h = layer_norm_no_affine(&xs, 1e-6)?;
         let h = h

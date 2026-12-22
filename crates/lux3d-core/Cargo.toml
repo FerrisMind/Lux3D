@@ -15,7 +15,7 @@ default = []
 vision-preproc = ["dep:mistralrs-vision"]
 cuda = ["candle-core/cuda", "candle-nn/cuda", "candle-transformers/cuda"]
 metal = ["candle-core/metal", "candle-nn/metal", "candle-transformers/metal"]
-wgpu = ["candle-core/wgpu", "candle-nn/wgpu", "candle-transformers/wgpu"]
+wgpu = ["candle-core/wgpu", "candle-nn/wgpu", "candle-transformers/wgpu", "dep:wgpu", "dep:pollster"]
 vulkan = ["candle-core/vulkan", "candle-nn/vulkan", "candle-transformers/vulkan"]
 
 [dependencies]
@@ -44,6 +44,11 @@ isomesh.workspace = true
 lin_alg.workspace = true
 ndarray.workspace = true
 ndarray-npy.workspace = true
+# Direct wgpu access is only used to query adapter features (SHADER_F16) for
+# the dense-DiT F16 fallback; version/features mirror candle-core's native
+# wgpu dependency so Cargo unifies the crate.
+wgpu = { version = "29", default-features = false, features = ["vulkan", "dx12", "metal", "gles", "wgsl"], optional = true }
+pollster = { version = "0.4", optional = true }
 
 [dev-dependencies]
 criterion = { version = "0.8", default-features = false }

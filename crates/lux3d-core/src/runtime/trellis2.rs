@@ -1494,6 +1494,32 @@ const RAW_STAGE_FILES: [(&str, &str); 9] = [
     ("tex_dec", "ckpts/tex_dec_next_dc_f16c32_fp16.safetensors"),
 ];
 
+/// Dense transformer stage prefixes that load in F16 on GPU. These are the
+/// ~1.29B-parameter flow DiTs (~2.58 GiB F16 on disk); F32 weights alone cost
+/// ~5.16 GiB. CUDA/Vulkan/WGPU keep them F16 (native F16 block math where the
+/// device supports it, else F16 weights with F32 block math via per-layer
+/// casts). CPU keeps F32.
+const DENSE_DIT_STAGE_PREFIXES: [&str; 5] = [
+    "ss_flow",
+    "shape_dit_512",
+    "shape_dit_1024",
+    "tex_dit_512",
+    "tex_dit_1024",
+];
+
+fn stage_load_dtype_for(prefix: &str, is_gpu: bool) -> DType {
+    if is_gpu && DENSE_DIT_STAGE_PREFIXES.contains(&prefix) {
+        DType::F16
+    } else {
+        DType::F32
+    }
+}
+
+fn stage_load_dtype(prefix: &str, device: &Device) -> DType {
+    let is_gpu = device.is_cuda() || device.is_vulkan() || device.is_wgpu();
+    stage_load_dtype_for(prefix, is_gpu)
+}
+
 /// Stage models pinned on the device by a `low_vram = false` run (the
 /// reference `Trellis2ImageTo3DPipeline.to(device)` pinning branch,
 /// `trellis2_image_to_3d.py:119-125`).
@@ -1722,7 +1748,13 @@ impl Trellis2Pipeline {
     /// matching the stage loaders' convention. For the canonical package the
     /// merged file is namespaced with `.pp(prefix)`; for a raw dir the stage
     /// file already carries bare keys, so it is mmap-ed directly.
+    ///
+    /// Dense DiT stages load in F16 on GPU backends (CUDA/Vulkan/WGPU; half
+    /// the weight/activation footprint, the blocks keep F32-internal math for
+    /// norms and fall back to F32 block math with per-layer casts where the
+    /// device lacks native F16). CPU and the remaining stages keep F32.
     fn stage_var_builder(&self, prefix: &str, device: &Device) -> Result<VarBuilder<'static>> {
+        let load_dtype = stage_load_dtype(prefix, device);
         match (&self.raw_dir, &self.weights) {
             (Some((dir, raw_device)), _) => {
                 if raw_device.location() != device.location() {
@@ -1744,7 +1776,7 @@ impl Trellis2Pipeline {
                 let vb = unsafe {
                     VarBuilder::from_mmaped_safetensors(
                         std::slice::from_ref(&file),
-                        DType::F32,
+                        load_dtype,
                         device,
                     )
                 }
@@ -1756,7 +1788,7 @@ impl Trellis2Pipeline {
             (None, Some(weights)) => {
                 // SAFETY: mmap-backed; the canonical file outlives the tensor
                 // set produced from it and is not mutated.
-                let vb = unsafe { weights.var_builder(DType::F32, device) }.map_err(|source| {
+                let vb = unsafe { weights.var_builder(load_dtype, device) }.map_err(|source| {
                     Lux3dError::CanonicalWeightsValidation {
                         message: format!("failed to open canonical TRELLIS.2 weights: {source}"),
                     }
@@ -4370,6 +4402,32 @@ mod tests {
             rmbg: None,
             raw_dir: None,
             resident: Mutex::new(ResidentStages::default()),
+        }
+    }
+
+    /// Dense DiT stages load F16 on every GPU backend (CUDA/Vulkan/WGPU);
+    /// CPU and every other stage stay F32 so CPU parity and the VAE/DINO
+    /// contracts are unchanged.
+    #[test]
+    fn dense_dit_stage_load_dtype_is_f16_on_gpu_only() {
+        for prefix in [
+            "ss_flow",
+            "shape_dit_512",
+            "shape_dit_1024",
+            "tex_dit_512",
+            "tex_dit_1024",
+        ] {
+            assert_eq!(DType::F16, stage_load_dtype_for(prefix, true), "{prefix}");
+            assert_eq!(DType::F32, stage_load_dtype_for(prefix, false), "{prefix}");
+            assert_eq!(
+                DType::F32,
+                stage_load_dtype(prefix, &Device::Cpu),
+                "{prefix} CPU"
+            );
+        }
+        for prefix in ["image_cond", "ss_dec", "shape_dec", "tex_dec", "shape_enc"] {
+            assert_eq!(DType::F32, stage_load_dtype_for(prefix, true), "{prefix}");
+            assert_eq!(DType::F32, stage_load_dtype_for(prefix, false), "{prefix}");
         }
     }
 

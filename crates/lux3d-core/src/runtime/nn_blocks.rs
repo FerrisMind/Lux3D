@@ -1,5 +1,5 @@
 use candle_core::quantized::{GgmlDType, QMatMul, QTensor};
-use candle_core::{DType, Result as CandleResult, Shape, Tensor};
+use candle_core::{DType, Device, Result as CandleResult, Shape, Tensor};
 use candle_nn::Module;
 
 use crate::weights::VarBuilder;
@@ -31,6 +31,123 @@ pub(crate) fn with_force_dense_f32<T>(f: impl FnOnce() -> T) -> T {
 
 fn force_dense_f32() -> bool {
     FORCE_DENSE_F32.with(std::cell::Cell::get)
+}
+
+/// Explicit override for dense-DiT F16 block math: `1`/`true` forces full
+/// F16 compute, `0`/`false` forces F32 block math with F16 weight storage.
+/// Unset uses the device capability (CUDA always, Vulkan `shaderFloat16`,
+/// WGPU `SHADER_F16`).
+fn f16_block_env_override() -> Option<bool> {
+    let raw = std::env::var("LUX3D_TRELLIS2_F16_BLOCK").ok()?;
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "on" => Some(true),
+        "0" | "false" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+/// True when F16 dense weights should run the surrounding block math in F16.
+///
+/// CUDA always supports F16 math. Vulkan consults the physical device's
+/// `shaderFloat16`; WGPU consults the adapter's `SHADER_F16` feature (queried
+/// via a throwaway `wgpu::Instance`, since candle's `WgpuDevice` does not
+/// expose its feature set). CPU/unknown devices return false, selecting F16
+/// weight storage with F32 block math: `load_linear` then wraps dense F16
+/// weights in [`LinearInner::DenseF16`], which casts each layer's activations
+/// to F16 for the matmul and restores the caller's dtype.
+pub(crate) fn device_prefers_f16_compute(device: &Device) -> bool {
+    if !device.is_cpu() {
+        if let Some(forced) = f16_block_env_override() {
+            return forced;
+        }
+    }
+    if device.is_cuda() {
+        return true;
+    }
+    #[cfg(feature = "vulkan")]
+    if let Device::Vulkan(vulkan) = device {
+        return vulkan.shader_float16_supported();
+    }
+    #[cfg(feature = "wgpu")]
+    if let Device::Wgpu(wgpu) = device {
+        return wgpu_shader_f16_supported(wgpu);
+    }
+    let _ = device;
+    false
+}
+
+/// Query whether the adapter backing `device` advertises `SHADER_F16`.
+/// Enumerates adapters using candle's backend selection and matches the
+/// selected device by adapter name, backend and (when reported) PCI bus id.
+/// Returns false when no matching adapter is found; the conservative fallback
+/// is F16 weight storage plus F32 block math.
+#[cfg(all(feature = "wgpu", not(target_arch = "wasm32")))]
+fn wgpu_shader_f16_supported(device: &candle_core::WgpuDevice) -> bool {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+
+    fn configured_backends() -> wgpu::Backends {
+        let backend_pref = std::env::var("CANDLE_WGPU_BACKENDS")
+            .ok()
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_else(|| "vulkan,primary".into());
+        if backend_pref.contains("all") {
+            wgpu::Backends::all()
+        } else if backend_pref.contains("dx12") && !backend_pref.contains("vulkan") {
+            wgpu::Backends::DX12
+        } else if backend_pref.contains("vulkan") && !backend_pref.contains("dx12") {
+            wgpu::Backends::VULKAN
+        } else {
+            wgpu::Backends::all()
+        }
+    }
+
+    fn query(device: &candle_core::WgpuDevice) -> bool {
+        let backends = configured_backends();
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let mut adapters = pollster::block_on(instance.enumerate_adapters(backends));
+        if adapters.is_empty() && backends != wgpu::Backends::all() {
+            let fallback =
+                wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+            adapters = pollster::block_on(fallback.enumerate_adapters(wgpu::Backends::all()));
+        }
+        let name = device.adapter_name();
+        let backend = device.adapter_backend();
+        let pci = device.adapter_pci_bus_id();
+        adapters.into_iter().any(|adapter| {
+            let info = adapter.get_info();
+            info.name == name
+                && format!("{:?}", info.backend) == backend
+                && (pci.is_empty() || info.device_pci_bus_id == pci)
+                && adapter.features().contains(wgpu::Features::SHADER_F16)
+        })
+    }
+
+    // `load_linear` calls this once per matrix; cache the adapter query.
+    static CACHE: OnceLock<Mutex<HashMap<(String, String, String), bool>>> = OnceLock::new();
+    let key = (
+        device.adapter_name().to_owned(),
+        device.adapter_backend().to_owned(),
+        device.adapter_pci_bus_id().to_owned(),
+    );
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(&cached) = guard.get(&key) {
+            return cached;
+        }
+    }
+    let support = query(device);
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(key, support);
+    }
+    support
+}
+
+#[cfg(all(feature = "wgpu", target_arch = "wasm32"))]
+fn wgpu_shader_f16_supported(_device: &candle_core::WgpuDevice) -> bool {
+    // WebGPU browsers commonly expose SHADER_F16 and there is no synchronous
+    // adapter-feature query here; keep the full-F16 dense-DiT path.
+    true
 }
 
 /// Fetch a tensor of the expected shape from a safetensors or GGUF backend.
@@ -68,7 +185,8 @@ pub(crate) fn get_weight_shaped(
 /// GGUF package keeps Q8_0/Q4_0/k-quant weights packed in a [`QMatMul`], so
 /// the matmul runs the backend's integer-dot-product kernels and the weights
 /// stay compressed in VRAM. F32/F16 GGUF entries are dequantized to a dense
-/// layer, which keeps F16 storage as a container-only option for now.
+/// layer. Dense F16 weights on devices without native F16 block math use
+/// [`LinearInner::DenseF16`] instead (F16 storage, per-layer casts).
 #[derive(Debug, Clone)]
 pub(crate) struct Linear {
     inner: LinearInner,
@@ -77,10 +195,11 @@ pub(crate) struct Linear {
 #[derive(Debug, Clone)]
 enum LinearInner {
     Dense(candle_nn::Linear),
-    /// WGPU memory-saving dense path: packed GGUF weights are dequantized
-    /// once to F16 instead of F32, halving weight VRAM. Activations are cast
-    /// to F16 for the matmul and the result is cast back to the caller's
-    /// dtype, so the rest of the pipeline keeps its original precision.
+    /// F16 dense weight storage with F32 caller activations: used by the
+    /// WGPU dequant path and as the no-native-F16 fallback for dense F16
+    /// weights. Activations are cast to F16 for the matmul and the result is
+    /// cast back to the caller's dtype, so the surrounding pipeline keeps its
+    /// original precision.
     DenseF16(candle_nn::Linear),
     Quant {
         weight: QMatMul,
@@ -95,6 +214,13 @@ impl Linear {
         match &self.inner {
             LinearInner::Dense(l) | LinearInner::DenseF16(l) => l.weight().dim(1).unwrap_or(0),
             LinearInner::Quant { in_dim, .. } => *in_dim,
+        }
+    }
+
+    pub(crate) fn out_dim(&self) -> usize {
+        match &self.inner {
+            LinearInner::Dense(l) | LinearInner::DenseF16(l) => l.weight().dim(0).unwrap_or(0),
+            LinearInner::Quant { out_dim, .. } => *out_dim,
         }
     }
 
@@ -204,29 +330,45 @@ fn load_linear(vb: VarBuilder, in_dim: usize, out_dim: usize, bias: bool) -> Can
         }
     }
     let weight = vb.get((out_dim, in_dim), "weight")?;
-    Ok(Linear {
-        inner: LinearInner::Dense(candle_nn::Linear::new(weight, bias)),
-    })
+    // F16 dense weights on a device without native F16 block math (WGPU
+    // without SHADER_F16, Vulkan without shaderFloat16) stay F16 in VRAM but
+    // each linear casts its activations and restores the caller dtype.
+    let inner = if weight.dtype() == DType::F16 && !device_prefers_f16_compute(&weight.device()) {
+        let bias = bias
+            .map(|bias| {
+                if bias.dtype() == DType::F16 {
+                    Ok(bias)
+                } else {
+                    bias.to_dtype(DType::F16)
+                }
+            })
+            .transpose()?;
+        LinearInner::DenseF16(candle_nn::Linear::new(weight, bias))
+    } else {
+        LinearInner::Dense(candle_nn::Linear::new(weight, bias))
+    };
+    Ok(Linear { inner })
 }
 
 /// Keep packed weights for the quantized dtypes; dequantize raw F16/F32 GGUF
 /// entries so they behave exactly like the dense safetensors path.
 ///
-/// WGPU override: every packed GGML dtype is dequantized to dense F32 at
-/// load, because its packed-weight `quantized_matmul` shader runs at ~2.8
-/// GFLOP/s on the 32x32 tile (measured 192 ms per q8 4096x1024x1024 GEMM on
-/// an RTX 3060), so a q8 TRELLIS.2 stage spends ~162 s per sampler step in
-/// that kernel while the dense f32 warp-tile matmul takes ~18 ms for the same
-/// shape. Dequantizing each stage's weights once at load (then dropping the
-/// packed QTensor) trades ~4x weight VRAM for ~10x GEMM throughput; stages
-/// are loaded and dropped sequentially, so the peak stays inside 12 GiB.
+/// WGPU default: every packed GGML dtype is dequantized at load, because its
+/// packed-weight `quantized_matmul` shader runs at ~2.8 GFLOP/s on the 32x32
+/// tile (measured 192 ms per q8 4096x1024x1024 GEMM on an RTX 3060), so a q8
+/// TRELLIS.2 stage spends ~162 s per sampler step in that kernel while the
+/// dense warp-tile matmul takes ~18 ms for the same shape. Dequantizing each
+/// stage's weights once at load (then dropping the packed QTensor) trades
+/// weight VRAM for ~10x GEMM throughput; stages are loaded and dropped
+/// sequentially, so the peak stays inside 12 GiB. The dense target follows the
+/// stage builder: an F16 builder (TRELLIS.2 dense DiT) returns `DenseF16`,
+/// which halves the weight footprint; an F32 builder returns dense F32.
 /// `LUX3D_WGPU_DEQUANT_WEIGHTS=0` restores packed weights (including the
-/// K-quant path with its Q8K dispatch limit). `=f16` dequantizes packed
-/// weights to dense F16 instead, which halves the weight footprint — but
+/// K-quant path with its Q8K dispatch limit). `=f16` forces dense F16 — but
 /// candle's WGPU F16 GEMM mishandles batch > 1 (a whole-model TripoSG
 /// `--num-shapes 2` run yields one noisy and one empty mesh), so whole-model
 /// packages that need a real batch should stay packed (`=0`), which is also
-/// the leanest layout; activations stay F32 and the VAE decode is dense F32.
+/// the leanest layout.
 fn quantized_linear(
     qt: QTensor,
     vb: &VarBuilder,

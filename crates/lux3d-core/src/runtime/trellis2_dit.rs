@@ -14,18 +14,43 @@
 //!
 //! RoPE phases are a registered buffer in the reference (not saved in the
 //! safetensors file) and are recomputed here from the 16^3 meshgrid
-//! coordinates. F32 compute throughout (locked decision 3); the checkpoint
-//! is bf16 and the VarBuilder materializes F32 on access.
+//! coordinates. Compute follows the loaded weight dtype and device: F32 on
+//! CPU/F32 stages, F16 on GPU dense stages when the device supports native
+//! F16 block math (CUDA, Vulkan shaderFloat16, WGPU SHADER_F16). Devices
+//! without F16 block math keep F16 weight storage and run F32 block math via
+//! per-layer `DenseF16` casts. The stage boundary casts inputs (F32 sampler
+//! latents/conditioning) into the compute dtype and returns F32 so the sampler
+//! and VAE keep their F32 contract.
 
-use candle_core::{Result as CandleResult, Tensor};
+use candle_core::{DType, Device, Result as CandleResult, Tensor};
 
-use super::nn_blocks::{Linear, linear};
+use super::nn_blocks::{Linear, device_prefers_f16_compute, linear};
 use super::trellis2_blocks::{
     Trellis2AdaLn, Trellis2DenseBlock, Trellis2Rope3d, Trellis2TimestepEmbedder,
     cubic_token_coords, layer_norm_no_affine,
 };
 use super::trellis2_sparse::SparseFeats;
 use crate::weights::VarBuilder;
+
+/// Compute dtype for a dense DiT stage: F16 when the dense weights are F16
+/// (safetensors F16 load or GGUF F16/DenseF16 dequant) and the device supports
+/// native F16 block math, else F32 (CPU/F32 stages, packed QMatMul GGUF stages
+/// whose kernels run on F32, and F16-weight/F32-block fallback devices).
+fn compute_dtype_for(input_layer: &Linear, device: &Device) -> DType {
+    if input_layer.dtype() == DType::F16 && device_prefers_f16_compute(device) {
+        DType::F16
+    } else {
+        DType::F32
+    }
+}
+
+fn cast_like(xs: &Tensor, dtype: DType) -> CandleResult<Tensor> {
+    if xs.dtype() == dtype {
+        Ok(xs.clone())
+    } else {
+        xs.to_dtype(dtype)
+    }
+}
 
 /// Sparse-structure flow DiT architecture parameters (checkpoint
 /// `ss_flow_img_dit_1_3B_64_bf16.json` args).
@@ -146,6 +171,7 @@ impl Trellis2SsConfig {
 #[derive(Debug)]
 pub struct Trellis2SsDit {
     config: Trellis2SsConfig,
+    compute_dtype: DType,
     t_embedder: Trellis2TimestepEmbedder,
     ada_ln: Trellis2AdaLn,
     input_layer: Linear,
@@ -172,6 +198,7 @@ impl Trellis2SsDit {
         let t_embedder = Trellis2TimestepEmbedder::load(vb.pp("t_embedder"), channels)?;
         let ada_ln = Trellis2AdaLn::load(vb.pp("adaLN_modulation"), channels)?;
         let input_layer = linear(vb.pp("input_layer"), config.in_channels, channels, true)?;
+        let compute_dtype = compute_dtype_for(&input_layer, vb.device());
         let mut blocks = Vec::with_capacity(config.num_blocks);
         for index in 0..config.num_blocks {
             blocks.push(Trellis2DenseBlock::load(
@@ -191,9 +218,12 @@ impl Trellis2SsDit {
         let rope = Trellis2Rope3d::new(config.head_dim());
         let coords = cubic_token_coords(config.resolution);
         let (rope_cos, rope_sin) = rope.cos_sin(&coords, vb.device())?;
+        let rope_cos = cast_like(&rope_cos, compute_dtype)?;
+        let rope_sin = cast_like(&rope_sin, compute_dtype)?;
 
         Ok(Self {
             config: config.clone(),
+            compute_dtype,
             t_embedder,
             ada_ln,
             input_layer,
@@ -238,16 +268,23 @@ impl Trellis2SsDit {
             );
         }
         let _ = (cond_batch, cond_tokens);
-        let hidden = self.input_layer.forward(tokens)?;
-        let t_emb = self.ada_ln.forward(&self.t_embedder.forward(t_model)?)?;
+        let tokens = cast_like(tokens, self.compute_dtype)?;
+        let cond = cast_like(cond, self.compute_dtype)?;
+        let hidden = self.input_layer.forward(&tokens)?;
+        let t_emb = self
+            .ada_ln
+            .forward(&self.t_embedder.forward_with_dtype(t_model, self.compute_dtype)?)?;
+        let t_emb = cast_like(&t_emb, hidden.dtype())?;
         let mut xs = hidden;
         for block in &self.blocks {
-            xs = block.forward(&xs, &t_emb, cond, &self.rope_cos, &self.rope_sin)?;
+            xs = block.forward(&xs, &t_emb, &cond, &self.rope_cos, &self.rope_sin)?;
         }
         // Final non-affine F.layer_norm with eps 1e-5 (reference default),
         // then the output projection back to latent channels.
         let normed = layer_norm_no_affine(&xs, 1e-5)?;
-        self.out_layer.forward(&normed)
+        let out = self.out_layer.forward(&normed)?;
+        // Downstream sampler/VAE math is F32: restore the boundary dtype.
+        out.to_dtype(DType::F32)
     }
 
     /// Full model forward: `x: [B, 8, 16, 16, 16]`, `t_model = 1000 * t`,
@@ -468,10 +505,12 @@ impl Trellis2SlatConfig {
 /// `input_layer` Linear(in, model_channels) -> 30 modulated blocks (adaLN
 /// self attention with RoPE phases from the token coords, cross attention to
 /// the DINOv3 cond) -> final non-affine `F.layer_norm` (eps 1e-5) ->
-/// `out_layer` Linear(model_channels, out). F32 compute throughout.
+/// `out_layer` Linear(model_channels, out). The stage boundary casts inputs
+/// to the compute dtype and returns F32.
 #[derive(Debug)]
 pub struct Trellis2SlatDit {
     config: Trellis2SlatConfig,
+    compute_dtype: DType,
     t_embedder: Trellis2TimestepEmbedder,
     ada_ln: Trellis2AdaLn,
     input_layer: Linear,
@@ -496,6 +535,7 @@ impl Trellis2SlatDit {
         let t_embedder = Trellis2TimestepEmbedder::load(vb.pp("t_embedder"), channels)?;
         let ada_ln = Trellis2AdaLn::load(vb.pp("adaLN_modulation"), channels)?;
         let input_layer = linear(vb.pp("input_layer"), config.in_channels, channels, true)?;
+        let compute_dtype = compute_dtype_for(&input_layer, vb.device());
         let mut blocks = Vec::with_capacity(config.num_blocks);
         for index in 0..config.num_blocks {
             blocks.push(Trellis2DenseBlock::load(
@@ -513,6 +553,7 @@ impl Trellis2SlatDit {
         let out_layer = linear(vb.pp("out_layer"), channels, config.out_channels, true)?;
         Ok(Self {
             config: config.clone(),
+            compute_dtype,
             t_embedder,
             ada_ln,
             input_layer,
@@ -582,16 +623,25 @@ impl Trellis2SlatDit {
             );
         }
         let (feats, cos, sin) = self.prepare(feats, coords)?;
+        let feats = cast_like(&feats, self.compute_dtype)?;
+        let cos = cast_like(&cos, self.compute_dtype)?;
+        let sin = cast_like(&sin, self.compute_dtype)?;
+        let cond = cast_like(cond, self.compute_dtype)?;
         let xs = self.input_layer.forward(&feats)?.unsqueeze(0)?; // [1, N, C]
-        let t_emb = self.ada_ln.forward(&self.t_embedder.forward(t_model)?)?;
+        let t_emb = self
+            .ada_ln
+            .forward(&self.t_embedder.forward_with_dtype(t_model, self.compute_dtype)?)?;
+        let t_emb = cast_like(&t_emb, xs.dtype())?;
         let mut xs = xs;
         for block in &self.blocks {
-            xs = block.forward(&xs, &t_emb, cond, &cos, &sin)?;
+            xs = block.forward(&xs, &t_emb, &cond, &cos, &sin)?;
         }
         // Final non-affine F.layer_norm with eps 1e-5 (reference default),
         // then the output projection back to latent channels.
         let normed = layer_norm_no_affine(&xs, 1e-5)?;
-        self.out_layer.forward(&normed.squeeze(0)?)
+        let out = self.out_layer.forward(&normed.squeeze(0)?)?;
+        // Downstream sampler/VAE math is F32: restore the boundary dtype.
+        out.to_dtype(DType::F32)
     }
 
     /// `SparseFeats` convenience wrapper around [`Self::forward`] (crate
