@@ -1,5 +1,6 @@
 mod auxiliary;
 mod quantize;
+pub mod shards;
 pub use auxiliary::{
     AuxiliaryWeightSetPaths, AuxiliaryWeightsManifest, load_auxiliary_canonical_weights,
 };
@@ -9,9 +10,15 @@ pub use quantize::{
     quantize_auxiliary_checkpoint, quantize_checkpoint, quantize_checkpoint_with_merges,
     quantize_scribble_standalone, resolve_scribble_dit_source,
 };
+pub use shards::{
+    GGUF_SHARD_OPTIONAL_KEY, GGUF_SHARD_PLAN_KEY, GGUF_SHARD_PREFIXES_KEY, GGUF_SHARD_ROLE_KEY,
+    GGUF_SPLIT_COUNT_KEY, GGUF_SPLIT_NO_KEY, GGUF_SPLIT_TENSORS_COUNT_KEY, ShardSpec,
+    TRELLIS2_DIT_PREFIXES, Trellis2ShardPlan, WeightShard, WeightShardSet, parse_shard_filename,
+    shard_filename, top_level_prefix, validate_prefixes_disjoint,
+};
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     fs,
     io::Read,
     path::{Path, PathBuf},
@@ -113,6 +120,9 @@ pub struct CanonicalWeightSetPaths {
     /// `Some` for a standalone `model.gguf` that carries `resolved_config`
     /// in its metadata; `None` for safetensors packages.
     pub embedded_resolved_config: Option<serde_json::Value>,
+    /// `Some` for a sharded GGUF weight set; `None` for safetensors packages
+    /// and legacy monolithic `model.gguf` files.
+    pub shards: Option<WeightShardSet>,
 }
 
 impl CanonicalWeightSetPaths {
@@ -131,6 +141,15 @@ impl CanonicalWeightSetPaths {
         dtype: DType,
         device: &Device,
     ) -> candle_core::Result<VarBuilder<'static>> {
+        if let Some(shards) = &self.shards {
+            return Err(candle_core::Error::Msg(format!(
+                "sharded GGUF weight set ({} splits, first split `{}`) cannot be opened as one VarBuilder; \
+                 route each stage prefix to its shard with `WeightShardSet::ensure_prefix_available` \
+                 and `VarBuilder::from_gguf`",
+                shards.split_count,
+                shards.first_split_path().display()
+            )));
+        }
         let gguf_file = if is_gguf_path(&self.canonical_file) {
             self.canonical_file.clone()
         } else {
@@ -468,7 +487,7 @@ pub fn load_canonical_weights(
     if let Some(path) = options.canonical_dir {
         if path.is_file() {
             if is_gguf_path(&path) {
-                return load_standalone_gguf(family, path);
+                return load_gguf_file(family, path);
             }
             return Err(Lux3dError::CanonicalWeightsValidation {
                 message: format!(
@@ -609,10 +628,16 @@ fn load_canonical_package(
 
     // A standalone quantized package contains only `model.gguf`; it embeds
     // the resolved config in GGUF metadata. Normalization plans still require
-    // the safetensors source.
+    // the safetensors source. When no standalone file is present, look for a
+    // unique sharded GGUF first split in the directory.
     if !canonical_file.is_file() {
-        if gguf_file.is_file() && expected_plan.is_none() {
-            return load_standalone_gguf(family, gguf_file);
+        if expected_plan.is_none() {
+            if gguf_file.is_file() {
+                return load_gguf_file(family, gguf_file);
+            }
+            if let Some(first_split) = discover_first_split(&package_dir)? {
+                return load_sharded_gguf_from_first_split(family, first_split);
+            }
         }
         return Err(Lux3dError::MissingCanonicalArtifact {
             path: canonical_file,
@@ -643,14 +668,53 @@ fn load_canonical_package(
         manifest_file,
         checksums_file,
         embedded_resolved_config: None,
+        shards: None,
     })
 }
 
-fn load_standalone_gguf(
+fn load_gguf_file(family: ModelFamily, gguf_file: PathBuf) -> Result<CanonicalWeightSetPaths> {
+    let split_named_first = if let Some((prefix, split_no, split_count)) =
+        parse_shard_filename(&gguf_file)
+    {
+        if split_no != 0 {
+            let first_split = shard_filename(&prefix, 0, split_count);
+            return Err(Lux3dError::CanonicalWeightsValidation {
+                message: format!(
+                    "GGUF `{}` is shard {} of {}, not the first split; open the first split `{}` instead",
+                    gguf_file.display(),
+                    split_no + 1,
+                    split_count,
+                    first_split.display()
+                ),
+            });
+        }
+        true
+    } else {
+        false
+    };
+    let content = read_gguf_content(&gguf_file)?;
+    if is_sharded_gguf(&content) {
+        return load_sharded_gguf(family, gguf_file, content);
+    }
+    if split_named_first {
+        return Err(split_style_without_metadata_error(&gguf_file));
+    }
+    load_standalone_gguf_from_content(family, gguf_file, &content)
+}
+
+fn split_style_without_metadata_error(path: &Path) -> Lux3dError {
+    validation(format!(
+        "GGUF `{}` has split-style filename but no GGUF split metadata",
+        path.display()
+    ))
+}
+
+fn load_standalone_gguf_from_content(
     family: ModelFamily,
     gguf_file: PathBuf,
+    content: &gguf_file::Content,
 ) -> Result<CanonicalWeightSetPaths> {
-    let standalone = read_standalone_gguf(&gguf_file, family.as_str())?;
+    let standalone = standalone_metadata_from_content(&gguf_file, family.as_str(), content)?;
     let manifest = CanonicalWeightsManifest {
         family,
         variant: None,
@@ -670,7 +734,530 @@ fn load_standalone_gguf(
         manifest_file: gguf_file.clone(),
         checksums_file: gguf_file,
         embedded_resolved_config: Some(standalone.resolved_config),
+        shards: None,
     })
+}
+
+fn discover_first_split(dir: &Path) -> Result<Option<PathBuf>> {
+    if !dir.is_dir() {
+        return Ok(None);
+    }
+    let entries = fs::read_dir(dir).map_err(|source| Lux3dError::ModelAssetIo {
+        path: dir.to_path_buf(),
+        source,
+    })?;
+    let mut first_splits: Vec<PathBuf> = Vec::new();
+    let mut non_first: Vec<(PathBuf, PathBuf, u16)> = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|source| Lux3dError::ModelAssetIo {
+            path: dir.to_path_buf(),
+            source,
+        })?;
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some((prefix, split_no, split_count)) = parse_shard_filename(&path) else {
+            continue;
+        };
+        if split_no == 0 {
+            first_splits.push(path);
+        } else {
+            non_first.push((path, prefix, split_count));
+        }
+    }
+    first_splits.sort();
+    if first_splits.len() > 1 {
+        let listed = first_splits
+            .iter()
+            .map(|path| format!("`{}`", path.display()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(Lux3dError::CanonicalWeightsValidation {
+            message: format!(
+                "directory `{}` contains multiple GGUF first-split shards ({listed}); pass the intended first split path explicitly",
+                dir.display()
+            ),
+        });
+    }
+    if let Some(first) = first_splits.into_iter().next() {
+        return Ok(Some(first));
+    }
+    if let Some((path, prefix, split_count)) = non_first.into_iter().next() {
+        let expected = shard_filename(&prefix, 0, split_count);
+        return Err(Lux3dError::CanonicalWeightsValidation {
+            message: format!(
+                "directory `{}` contains GGUF shard `{}` but no first split; open the first split `{}` instead",
+                dir.display(),
+                path.display(),
+                expected.display()
+            ),
+        });
+    }
+    Ok(None)
+}
+
+fn load_sharded_gguf_from_first_split(
+    family: ModelFamily,
+    first_split: PathBuf,
+) -> Result<CanonicalWeightSetPaths> {
+    if let Some((_, split_no, split_count)) = parse_shard_filename(&first_split) {
+        if split_no != 0 {
+            let prefix = parse_shard_filename(&first_split)
+                .map(|(prefix, _, _)| prefix)
+                .unwrap_or_else(|| first_split.clone());
+            let expected = shard_filename(&prefix, 0, split_count);
+            return Err(Lux3dError::CanonicalWeightsValidation {
+                message: format!(
+                    "GGUF `{}` is shard {} of {}, not the first split; open the first split `{}` instead",
+                    first_split.display(),
+                    split_no + 1,
+                    split_count,
+                    expected.display()
+                ),
+            });
+        }
+    }
+    let content = read_gguf_content(&first_split)?;
+    if !is_sharded_gguf(&content) {
+        return Err(split_style_without_metadata_error(&first_split));
+    }
+    load_sharded_gguf(family, first_split, content)
+}
+
+fn load_sharded_gguf(
+    family: ModelFamily,
+    first_split: PathBuf,
+    first_content: gguf_file::Content,
+) -> Result<CanonicalWeightSetPaths> {
+    if family != ModelFamily::Trellis2 {
+        return Err(validation(format!(
+            "sharded GGUF packages are only supported for family `trellis2`, requested `{family}`"
+        )));
+    }
+    let Some((prefix, filename_split_no, filename_split_count)) =
+        parse_shard_filename(&first_split)
+    else {
+        return Err(validation(format!(
+            "GGUF `{}` carries split metadata but does not use the `<prefix>-00001-of-0000N.gguf` split naming convention; shard files must be named by split, not `{}`",
+            first_split.display(),
+            first_split
+                .file_name()
+                .and_then(|value| value.to_str())
+                .unwrap_or("model.gguf")
+        )));
+    };
+    if filename_split_no != 0 {
+        let expected = shard_filename(&prefix, 0, filename_split_count);
+        return Err(validation(format!(
+            "GGUF `{}` is shard {} of {}, not the first split; open the first split `{}` instead",
+            first_split.display(),
+            filename_split_no + 1,
+            filename_split_count,
+            expected.display()
+        )));
+    }
+
+    let split_no = required_split_u16(&first_content, GGUF_SPLIT_NO_KEY, &first_split)?;
+    if split_no != 0 {
+        return Err(validation(format!(
+            "GGUF `{}` first-split filename disagrees with metadata `{GGUF_SPLIT_NO_KEY} = {split_no}`; the file is corrupt or mislabeled",
+            first_split.display()
+        )));
+    }
+    let split_count = required_split_u16(&first_content, GGUF_SPLIT_COUNT_KEY, &first_split)?;
+    if split_count == 0 {
+        return Err(validation(format!(
+            "GGUF `{}` declares `{GGUF_SPLIT_COUNT_KEY}` = 0",
+            first_split.display()
+        )));
+    }
+    if split_count != filename_split_count {
+        return Err(validation(format!(
+            "GGUF shard `{}` filename declares {filename_split_count} splits but `{GGUF_SPLIT_COUNT_KEY}` is {split_count}",
+            first_split.display()
+        )));
+    }
+    let declared_i32 =
+        required_split_i32(&first_content, GGUF_SPLIT_TENSORS_COUNT_KEY, &first_split)?;
+    if declared_i32 < 0 {
+        return Err(validation(format!(
+            "GGUF shard `{}` declares a negative `{GGUF_SPLIT_TENSORS_COUNT_KEY}` ({declared_i32})",
+            first_split.display()
+        )));
+    }
+    let declared_tensor_count = declared_i32 as usize;
+
+    let Some(stated_family) = optional_gguf_string(&first_content, GGUF_FAMILY_KEY, &first_split)?
+    else {
+        return Err(validation(format!(
+            "sharded GGUF first split `{}` is missing `{GGUF_FAMILY_KEY}`",
+            first_split.display()
+        )));
+    };
+    if stated_family != family.as_str() {
+        return Err(validation(format!(
+            "sharded GGUF `{}` is for family `{stated_family}`, requested `{}`",
+            first_split.display(),
+            family.as_str()
+        )));
+    }
+    let Some(resolved) =
+        optional_gguf_string(&first_content, GGUF_RESOLVED_CONFIG_KEY, &first_split)?
+    else {
+        return Err(validation(format!(
+            "sharded GGUF first split `{}` has no embedded `{GGUF_RESOLVED_CONFIG_KEY}`",
+            first_split.display()
+        )));
+    };
+    let resolved_config: serde_json::Value = serde_json::from_str(resolved).map_err(|source| {
+        validation(format!(
+            "sharded GGUF `{}` has invalid embedded resolved config: {source}",
+            first_split.display()
+        ))
+    })?;
+
+    let Some(plan_json) = optional_gguf_string(&first_content, GGUF_SHARD_PLAN_KEY, &first_split)?
+    else {
+        return Err(validation(format!(
+            "sharded GGUF first split `{}` is missing `{GGUF_SHARD_PLAN_KEY}`",
+            first_split.display()
+        )));
+    };
+    let plan = Trellis2ShardPlan::from_json(plan_json)?;
+    let canonical_plan = Trellis2ShardPlan::canonical();
+    if plan != canonical_plan {
+        return Err(validation(format!(
+            "sharded GGUF `{}` carries a shard plan that does not match the canonical TRELLIS.2 plan",
+            first_split.display()
+        )));
+    }
+    let split_count_usize = split_count as usize;
+    if split_count_usize > plan.shards.len() {
+        return Err(validation(format!(
+            "GGUF `{}` declares {split_count} splits but the shard plan has only {}",
+            first_split.display(),
+            plan.shards.len()
+        )));
+    }
+    for index in 0..split_count_usize {
+        if plan.spec(index as u16).is_none() {
+            return Err(validation(format!(
+                "GGUF `{}` declares split {} but the shard plan has no spec for it",
+                first_split.display(),
+                index
+            )));
+        }
+    }
+
+    let base_spec = plan.spec(0).expect("canonical plan has split 0");
+    validate_shard_metadata(&first_content, base_spec, &first_split)?;
+    validate_shard_tensors(&first_content, base_spec, &first_split)?;
+    let mut seen_tensors: HashSet<String> = first_content.tensor_infos.keys().cloned().collect();
+    let mut shards_vec = vec![weight_shard_from_content(
+        base_spec,
+        first_split.clone(),
+        &first_content,
+    )];
+
+    for sibling_split_no in 1..split_count {
+        let spec = plan
+            .spec(sibling_split_no)
+            .expect("validated split spec exists");
+        let sibling_path = shard_filename(&prefix, sibling_split_no, split_count);
+        if !sibling_path.is_file() {
+            if spec.optional {
+                continue;
+            }
+            return Err(validation(format!(
+                "missing required GGUF shard {} of {} (`{}`) at `{}`",
+                sibling_split_no + 1,
+                split_count,
+                spec.role,
+                sibling_path.display()
+            )));
+        }
+        let sibling_content = read_gguf_content(&sibling_path)?;
+        let sibling_split_no_meta =
+            required_split_u16(&sibling_content, GGUF_SPLIT_NO_KEY, &sibling_path)?;
+        if sibling_split_no_meta != sibling_split_no {
+            return Err(validation(format!(
+                "GGUF shard `{}` declares `{GGUF_SPLIT_NO_KEY}` = {sibling_split_no_meta}, expected {sibling_split_no}",
+                sibling_path.display()
+            )));
+        }
+        let sibling_split_count =
+            required_split_u16(&sibling_content, GGUF_SPLIT_COUNT_KEY, &sibling_path)?;
+        if sibling_split_count != split_count {
+            return Err(validation(format!(
+                "GGUF shard `{}` declares `{GGUF_SPLIT_COUNT_KEY}` = {sibling_split_count}, expected {split_count}",
+                sibling_path.display()
+            )));
+        }
+        let sibling_declared = required_split_i32(
+            &sibling_content,
+            GGUF_SPLIT_TENSORS_COUNT_KEY,
+            &sibling_path,
+        )?;
+        if sibling_declared != declared_i32 {
+            return Err(validation(format!(
+                "GGUF shard `{}` declares `{GGUF_SPLIT_TENSORS_COUNT_KEY}` = {sibling_declared}, expected {declared_i32}",
+                sibling_path.display()
+            )));
+        }
+        if let Some(sibling_family) =
+            optional_gguf_string(&sibling_content, GGUF_FAMILY_KEY, &sibling_path)?
+        {
+            if sibling_family != family.as_str() {
+                return Err(validation(format!(
+                    "GGUF shard `{}` is for family `{sibling_family}`, expected `{}`",
+                    sibling_path.display(),
+                    family.as_str()
+                )));
+            }
+        }
+        validate_shard_metadata(&sibling_content, spec, &sibling_path)?;
+        for name in sibling_content.tensor_infos.keys() {
+            if !seen_tensors.insert(name.clone()) {
+                return Err(validation(format!(
+                    "duplicate tensor `{name}` across GGUF shards (split {sibling_split_no} `{}` repeats an earlier shard's tensor)",
+                    sibling_path.display()
+                )));
+            }
+        }
+        validate_shard_tensors(&sibling_content, spec, &sibling_path)?;
+        shards_vec.push(weight_shard_from_content(
+            spec,
+            sibling_path,
+            &sibling_content,
+        ));
+    }
+
+    let present_tensor_count: usize = shards_vec.iter().map(|shard| shard.tensor_count).sum();
+    if present_tensor_count > declared_tensor_count {
+        return Err(validation(format!(
+            "present GGUF shard tensors ({present_tensor_count}) exceed declared `{GGUF_SPLIT_TENSORS_COUNT_KEY}` ({declared_tensor_count})"
+        )));
+    }
+    if shards_vec.len() == split_count_usize && present_tensor_count != declared_tensor_count {
+        return Err(validation(format!(
+            "all {split_count} GGUF shards are present but their tensor counts sum to {present_tensor_count}, declared `{GGUF_SPLIT_TENSORS_COUNT_KEY}` is {declared_tensor_count}"
+        )));
+    }
+
+    let mut dtype_histogram = BTreeMap::new();
+    for shard in &shards_vec {
+        for (dtype, count) in &shard.dtype_histogram {
+            *dtype_histogram.entry(dtype.clone()).or_insert(0usize) += count;
+        }
+    }
+    let first_name = first_split
+        .file_name()
+        .and_then(|value| value.to_str())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| GGUF_FILENAME.to_string());
+    let manifest = CanonicalWeightsManifest {
+        family,
+        variant: None,
+        normalizer_version: 0,
+        raw_files: Box::default(),
+        canonical_file: first_name.clone(),
+        resolved_config_file: first_name,
+        tensor_count: present_tensor_count,
+        dtype_histogram,
+        source_checksums: BTreeMap::new(),
+    };
+    let shard_set = WeightShardSet {
+        plan,
+        split_count,
+        declared_tensor_count,
+        shards: shards_vec,
+    };
+
+    Ok(CanonicalWeightSetPaths {
+        manifest,
+        canonical_file: first_split.clone(),
+        resolved_config_file: first_split.clone(),
+        manifest_file: first_split.clone(),
+        checksums_file: first_split,
+        embedded_resolved_config: Some(resolved_config),
+        shards: Some(shard_set),
+    })
+}
+
+fn validate_shard_metadata(
+    content: &gguf_file::Content,
+    spec: &ShardSpec,
+    path: &Path,
+) -> Result<()> {
+    if let Some(value) = content.metadata.get(GGUF_SHARD_ROLE_KEY) {
+        match value {
+            gguf_file::Value::String(role) if role == &spec.role => {}
+            gguf_file::Value::String(role) => {
+                return Err(validation(format!(
+                    "GGUF shard `{}` declares `{GGUF_SHARD_ROLE_KEY}` = `{role}`, expected `{}`",
+                    path.display(),
+                    spec.role
+                )));
+            }
+            _ => {
+                return Err(validation(format!(
+                    "GGUF shard `{}` metadata `{GGUF_SHARD_ROLE_KEY}` must be a String",
+                    path.display()
+                )));
+            }
+        }
+    }
+    if let Some(value) = content.metadata.get(GGUF_SHARD_OPTIONAL_KEY) {
+        match value {
+            gguf_file::Value::Bool(optional) if *optional == spec.optional => {}
+            gguf_file::Value::Bool(optional) => {
+                return Err(validation(format!(
+                    "GGUF shard `{}` declares `{GGUF_SHARD_OPTIONAL_KEY}` = {optional}, expected {}",
+                    path.display(),
+                    spec.optional
+                )));
+            }
+            _ => {
+                return Err(validation(format!(
+                    "GGUF shard `{}` metadata `{GGUF_SHARD_OPTIONAL_KEY}` must be a Bool",
+                    path.display()
+                )));
+            }
+        }
+    }
+    if let Some(value) = content.metadata.get(GGUF_SHARD_PREFIXES_KEY) {
+        let items = match value {
+            gguf_file::Value::Array(items) => items,
+            _ => {
+                return Err(validation(format!(
+                    "GGUF shard `{}` metadata `{GGUF_SHARD_PREFIXES_KEY}` must be an Array of Strings",
+                    path.display()
+                )));
+            }
+        };
+        let mut actual = Vec::with_capacity(items.len());
+        for item in items {
+            match item {
+                gguf_file::Value::String(prefix) => actual.push(prefix.clone()),
+                _ => {
+                    return Err(validation(format!(
+                        "GGUF shard `{}` metadata `{GGUF_SHARD_PREFIXES_KEY}` must contain only Strings",
+                        path.display()
+                    )));
+                }
+            }
+        }
+        let mut expected = spec.prefixes.clone();
+        actual.sort();
+        expected.sort();
+        if actual != expected {
+            return Err(validation(format!(
+                "GGUF shard `{}` declares `{GGUF_SHARD_PREFIXES_KEY}` = {actual:?}, expected {:?} for split {}",
+                path.display(),
+                expected,
+                spec.split_no
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_shard_tensors(
+    content: &gguf_file::Content,
+    spec: &ShardSpec,
+    path: &Path,
+) -> Result<()> {
+    for name in content.tensor_infos.keys() {
+        let prefix = top_level_prefix(name);
+        if !spec.prefixes.iter().any(|item| item == prefix) {
+            return Err(validation(format!(
+                "GGUF shard `{}` contains tensor `{name}` with prefix `{prefix}`, which does not belong to split {} (`{}`: {})",
+                path.display(),
+                spec.split_no,
+                spec.role,
+                spec.prefixes.join(", ")
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn weight_shard_from_content(
+    spec: &ShardSpec,
+    path: PathBuf,
+    content: &gguf_file::Content,
+) -> WeightShard {
+    let mut dtype_histogram = BTreeMap::new();
+    for info in content.tensor_infos.values() {
+        *dtype_histogram
+            .entry(quantize::dtype_name(info.ggml_dtype).to_string())
+            .or_insert(0usize) += 1;
+    }
+    WeightShard {
+        split_no: spec.split_no,
+        role: spec.role.clone(),
+        optional: spec.optional,
+        prefixes: spec.prefixes.clone(),
+        path,
+        tensor_count: content.tensor_infos.len(),
+        dtype_histogram,
+    }
+}
+
+fn read_gguf_content(path: &Path) -> Result<gguf_file::Content> {
+    let mut file = fs::File::open(path).map_err(|source| Lux3dError::ModelAssetIo {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let content = gguf_file::Content::read(&mut file).map_err(|source| {
+        validation(format!(
+            "failed to read GGUF `{}`: {source}",
+            path.display()
+        ))
+    })?;
+    drop(file);
+    Ok(content)
+}
+
+fn is_sharded_gguf(content: &gguf_file::Content) -> bool {
+    content.metadata.contains_key(GGUF_SPLIT_NO_KEY)
+        || content.metadata.contains_key(GGUF_SPLIT_COUNT_KEY)
+        || content.metadata.contains_key(GGUF_SPLIT_TENSORS_COUNT_KEY)
+}
+
+fn required_split_u16(content: &gguf_file::Content, key: &str, path: &Path) -> Result<u16> {
+    match content.metadata.get(key) {
+        Some(gguf_file::Value::U16(value)) => Ok(*value),
+        Some(other) => Err(validation(format!(
+            "GGUF `{}` metadata `{key}` must be U16, found {other:?}",
+            path.display()
+        ))),
+        None => Err(validation(format!(
+            "GGUF `{}` is missing required split metadata `{key}`",
+            path.display()
+        ))),
+    }
+}
+
+fn required_split_i32(content: &gguf_file::Content, key: &str, path: &Path) -> Result<i32> {
+    match content.metadata.get(key) {
+        Some(gguf_file::Value::I32(value)) => Ok(*value),
+        Some(other) => Err(validation(format!(
+            "GGUF `{}` metadata `{key}` must be I32, found {other:?}",
+            path.display()
+        ))),
+        None => Err(validation(format!(
+            "GGUF `{}` is missing required split metadata `{key}`",
+            path.display()
+        ))),
+    }
+}
+
+fn validation(message: impl Into<String>) -> Lux3dError {
+    Lux3dError::CanonicalWeightsValidation {
+        message: message.into(),
+    }
 }
 
 pub(crate) struct StandaloneGgufMetadata {
@@ -684,21 +1271,16 @@ pub(crate) fn read_standalone_gguf(
     gguf_file: &Path,
     expected_family: &str,
 ) -> Result<StandaloneGgufMetadata> {
-    let mut file = fs::File::open(gguf_file).map_err(|source| Lux3dError::ModelAssetIo {
-        path: gguf_file.to_path_buf(),
-        source,
-    })?;
-    let content = gguf_file::Content::read(&mut file).map_err(|source| {
-        Lux3dError::CanonicalWeightsValidation {
-            message: format!(
-                "failed to read standalone GGUF `{}`: {source}",
-                gguf_file.display()
-            ),
-        }
-    })?;
-    drop(file);
+    let content = read_gguf_content(gguf_file)?;
+    standalone_metadata_from_content(gguf_file, expected_family, &content)
+}
 
-    if let Some(stated) = gguf_metadata_string(&content, GGUF_FAMILY_KEY) {
+fn standalone_metadata_from_content(
+    gguf_file: &Path,
+    expected_family: &str,
+    content: &gguf_file::Content,
+) -> Result<StandaloneGgufMetadata> {
+    if let Some(stated) = gguf_metadata_string(content, GGUF_FAMILY_KEY) {
         if stated != expected_family {
             return Err(Lux3dError::CanonicalWeightsValidation {
                 message: format!(
@@ -708,7 +1290,7 @@ pub(crate) fn read_standalone_gguf(
             });
         }
     }
-    let Some(resolved) = gguf_metadata_string(&content, GGUF_RESOLVED_CONFIG_KEY) else {
+    let Some(resolved) = gguf_metadata_string(content, GGUF_RESOLVED_CONFIG_KEY) else {
         return Err(Lux3dError::CanonicalWeightsValidation {
             message: format!(
                 "standalone GGUF `{}` has no embedded `{GGUF_RESOLVED_CONFIG_KEY}`; \
@@ -744,6 +1326,21 @@ fn gguf_metadata_string<'a>(content: &'a gguf_file::Content, key: &str) -> Optio
     match content.metadata.get(key) {
         Some(gguf_file::Value::String(value)) => Some(value.as_str()),
         _ => None,
+    }
+}
+
+fn optional_gguf_string<'a>(
+    content: &'a gguf_file::Content,
+    key: &str,
+    path: &Path,
+) -> Result<Option<&'a str>> {
+    match content.metadata.get(key) {
+        Some(gguf_file::Value::String(value)) => Ok(Some(value.as_str())),
+        Some(_) => Err(validation(format!(
+            "GGUF `{}` metadata `{key}` must be a String",
+            path.display()
+        ))),
+        None => Ok(None),
     }
 }
 

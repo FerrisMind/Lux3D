@@ -2009,6 +2009,7 @@ mod tests {
                 manifest_file: PathBuf::new(),
                 checksums_file: PathBuf::new(),
                 embedded_resolved_config: None,
+                shards: None,
             },
             preprocess: VggtPreprocessStage::default(),
             neural: VggtNeuralStage,
