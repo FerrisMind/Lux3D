@@ -1786,6 +1786,19 @@ impl Trellis2Pipeline {
                 Ok(vb)
             }
             (None, Some(weights)) => {
+                if let Some(shards) = &weights.shards {
+                    let shard = shards
+                        .ensure_prefix_available(prefix, &format!("TRELLIS.2 stage `{prefix}`"))?;
+                    let vb = VarBuilder::from_gguf(&shard.path, load_dtype, device).map_err(
+                        |source| Lux3dError::CanonicalWeightsValidation {
+                            message: format!(
+                                "failed to open TRELLIS.2 shard `{prefix}` from {}: {source}",
+                                shard.path.display()
+                            ),
+                        },
+                    )?;
+                    return Ok(vb.pp(prefix));
+                }
                 // SAFETY: mmap-backed; the canonical file outlives the tensor
                 // set produced from it and is not mutated.
                 let vb = unsafe { weights.var_builder(load_dtype, device) }.map_err(|source| {
@@ -1799,6 +1812,42 @@ impl Trellis2Pipeline {
                 "Trellis2Pipeline has no weights loaded",
             )),
         }
+    }
+
+    /// Fail fast when a sharded weight set cannot serve the selected pipeline
+    /// variant:
+    ///
+    /// * `512` needs `shape_dit_512` + `tex_dit_512` (split 1, the optional
+    ///   `512` shard);
+    /// * `1024` needs `shape_dit_1024` + `tex_dit_1024` (split 2, the
+    ///   optional `resolutions-1024-1536` shard);
+    /// * `1024_cascade` and `1536_cascade` need BOTH the 512 DiTs (LR stage)
+    ///   and the 1024 DiTs (HR stage).
+    ///
+    /// Legacy monolithic and safetensors packages have no shard set and pass
+    /// unchanged.
+    fn validate_run_shards(&self, options: &Trellis2RunOptions) -> Result<()> {
+        let Some(weights) = self.weights.as_ref() else {
+            return Ok(());
+        };
+        let Some(shards) = weights.shards.as_ref() else {
+            return Ok(());
+        };
+        let requested = format!("TRELLIS.2 pipeline `{}`", options.pipeline_type.as_str());
+        let required_prefixes: &[&str] = match options.pipeline_type {
+            Trellis2PipelineType::R512 => &["shape_dit_512", "tex_dit_512"],
+            Trellis2PipelineType::R1024 => &["shape_dit_1024", "tex_dit_1024"],
+            Trellis2PipelineType::Cascade1024 | Trellis2PipelineType::Cascade1536 => &[
+                "shape_dit_512",
+                "tex_dit_512",
+                "shape_dit_1024",
+                "tex_dit_1024",
+            ],
+        };
+        for prefix in required_prefixes {
+            shards.ensure_prefix_available(prefix, &requested)?;
+        }
+        Ok(())
     }
 
     /// Open the run-scoped residency window when
@@ -2992,6 +3041,7 @@ impl Trellis2Pipeline {
         // (no-ops when disabled).
         options.postprocess.validate()?;
         options.texture_export.validate()?;
+        self.validate_run_shards(options)?;
         match options.pipeline_type {
             Trellis2PipelineType::R512 => self.run_core_single(
                 cond,
@@ -4063,6 +4113,7 @@ impl Trellis2Pipeline {
         options: &Trellis2RunOptions,
     ) -> Result<crate::contracts::Trellis2Mesh> {
         Self::check_single_sample(options)?;
+        self.validate_run_shards(options)?;
         let stages = self.run_from_path_with_stages(path, device, options)?;
         let mesh = stages.mesh.expect("run_from_path always produces a mesh");
         mesh.to_contract()
@@ -4079,6 +4130,7 @@ impl Trellis2Pipeline {
         options: &Trellis2RunOptions,
     ) -> Result<Trellis2Stages> {
         Self::check_single_sample(options)?;
+        self.validate_run_shards(options)?;
         // Residency window covers preprocessing + conditioning + all stages
         // (`low_vram = false` keeps the DINOv3 conditioning model resident
         // across the 512/1024 cond passes too).
@@ -4149,6 +4201,7 @@ impl Trellis2Pipeline {
         options: &Trellis2RunOptions,
     ) -> Result<Trellis2Stages> {
         Self::check_single_sample(options)?;
+        self.validate_run_shards(options)?;
         let _resident = self.enter_run_mode(options);
         let (cond, neg_cond) = self.image_conditioning(prepared, device)?;
         let cond_hr = match Self::needs_cond_1024(options.pipeline_type) {
@@ -4200,6 +4253,7 @@ impl Trellis2Pipeline {
         options: &Trellis2RunOptions,
     ) -> Result<crate::contracts::Trellis2Mesh> {
         Self::check_single_sample(options)?;
+        self.validate_run_shards(options)?;
         let _resident = self.enter_run_mode(options);
         self.run_with_latents_many_inner(
             cond,
@@ -4240,6 +4294,7 @@ impl Trellis2Pipeline {
         device: &Device,
         options: &Trellis2RunOptions,
     ) -> Result<Vec<Trellis2Stages>> {
+        self.validate_run_shards(options)?;
         let _resident = self.enter_run_mode(options);
         if tex_init.is_some() && !options.with_texture {
             return Err(Lux3dError::InvalidInput(
@@ -4311,6 +4366,7 @@ impl Trellis2Pipeline {
         device: &Device,
         options: &Trellis2RunOptions,
     ) -> Result<Vec<Trellis2Stages>> {
+        self.validate_run_shards(options)?;
         if options.num_samples == 0 {
             return Err(Lux3dError::InvalidInput(
                 "Trellis2 num_samples must be >= 1",
@@ -4411,6 +4467,242 @@ mod tests {
             raw_dir: None,
             resident: Mutex::new(ResidentStages::default()),
         }
+    }
+
+    /// Pipeline shell carrying a canonical four-split shard set with only the
+    /// listed split numbers present (shard paths follow the canonical
+    /// 4-shard file naming, `-0000N-of-00004.gguf`). No shard files are
+    /// needed for validation/routing tests.
+    fn sharded_test_pipeline_with_splits(present_splits: &[u16]) -> Trellis2Pipeline {
+        use crate::weights::{Trellis2ShardPlan, WeightShard, WeightShardSet};
+        let plan = Trellis2ShardPlan::canonical();
+        let split_count = 4;
+        let shards = present_splits
+            .iter()
+            .map(|&split_no| {
+                let spec = plan
+                    .spec(split_no)
+                    .unwrap_or_else(|| panic!("canonical plan has split {split_no}"));
+                WeightShard {
+                    split_no: spec.split_no,
+                    role: spec.role.clone(),
+                    optional: spec.optional,
+                    prefixes: spec.prefixes.clone(),
+                    path: PathBuf::from(format!(
+                        "trellis2-f16-{:05}-of-{:05}.gguf",
+                        spec.split_no + 1,
+                        split_count
+                    )),
+                    tensor_count: 0,
+                    dtype_histogram: std::collections::BTreeMap::new(),
+                }
+            })
+            .collect();
+        let weights = CanonicalWeightSetPaths {
+            manifest: crate::weights::CanonicalWeightsManifest {
+                family: ModelFamily::Trellis2,
+                variant: None,
+                normalizer_version: 1,
+                raw_files: Box::new([]),
+                canonical_file: "model.gguf".to_string(),
+                resolved_config_file: "resolved_config.json".to_string(),
+                tensor_count: 0,
+                dtype_histogram: std::collections::BTreeMap::new(),
+                source_checksums: std::collections::BTreeMap::new(),
+            },
+            canonical_file: PathBuf::from("trellis2-f16-00001-of-00004.gguf"),
+            resolved_config_file: PathBuf::from("resolved_config.json"),
+            manifest_file: PathBuf::from("manifest.json"),
+            checksums_file: PathBuf::from("checksums.json"),
+            embedded_resolved_config: None,
+            shards: Some(WeightShardSet {
+                plan,
+                split_count,
+                declared_tensor_count: 0,
+                shards,
+            }),
+        };
+        let config = Trellis2PipelineConfig::default();
+        Trellis2Pipeline {
+            weights: Some(weights),
+            preprocess: Trellis2Preprocess::new(config.shape_resolution).expect("preprocess"),
+            geometry: Trellis2GeometryStage,
+            export: Trellis2ExportStage,
+            config,
+            rmbg: None,
+            raw_dir: None,
+            resident: Mutex::new(ResidentStages::default()),
+        }
+    }
+
+    /// Base-only sharded pipeline (split 0 present; the optional 512,
+    /// 1024/1536 and texture-mesh shards are absent).
+    fn sharded_test_pipeline() -> Trellis2Pipeline {
+        sharded_test_pipeline_with_splits(&[0])
+    }
+
+    fn pipeline_options(pipeline_type: Trellis2PipelineType) -> Trellis2RunOptions {
+        Trellis2RunOptions {
+            pipeline_type,
+            ..Trellis2RunOptions::default()
+        }
+    }
+
+    /// Sharded weight validation enforces the four-split plan per pipeline
+    /// variant: `512` needs the `512` shard (split 1), `1024` needs the
+    /// `resolutions-1024-1536` shard (split 2), and both cascade modes need
+    /// both DiT shards. The optional `texture-mesh` shard (split 3) is not
+    /// required by any image-to-3D pipeline.
+    #[test]
+    fn validate_run_shards_requires_shard_2_for_non_512_pipelines() {
+        // 512 with only the base shard fails naming the missing `512` shard.
+        let base_only = sharded_test_pipeline();
+        let error = base_only
+            .validate_run_shards(&pipeline_options(Trellis2PipelineType::R512))
+            .expect_err("512 requires the optional `512` shard");
+        let message = error.to_string();
+        assert!(
+            message.contains("TRELLIS.2 pipeline `512`"),
+            "error must name the requested mode: {message}"
+        );
+        assert!(
+            message.contains("-00002-of-00004.gguf"),
+            "error must name the missing shard path: {message}"
+        );
+        assert!(
+            message.contains("GGUF shard 2 of 4 (`512`"),
+            "error must name the shard role: {message}"
+        );
+
+        // 512 with base + 512 passes.
+        let base_512 = sharded_test_pipeline_with_splits(&[0, 1]);
+        base_512
+            .validate_run_shards(&pipeline_options(Trellis2PipelineType::R512))
+            .expect("512 needs only the base + 512 shards");
+
+        // 1024 with base + 1024 passes (the 512 shard is not required).
+        let base_1024 = sharded_test_pipeline_with_splits(&[0, 2]);
+        base_1024
+            .validate_run_shards(&pipeline_options(Trellis2PipelineType::R1024))
+            .expect("1024 needs only the base + resolutions shards");
+
+        // Cascade with base + 512 but no 1024 shard fails naming split 3.
+        for (pipeline_type, mode) in [
+            (Trellis2PipelineType::Cascade1024, "1024_cascade"),
+            (Trellis2PipelineType::Cascade1536, "1536_cascade"),
+        ] {
+            let error = base_512
+                .validate_run_shards(&pipeline_options(pipeline_type))
+                .expect_err("cascade requires the 1024 shard");
+            let message = error.to_string();
+            assert!(
+                message.contains(&format!("TRELLIS.2 pipeline `{mode}`")),
+                "error must name the requested mode: {message}"
+            );
+            assert!(
+                message.contains("-00003-of-00004.gguf"),
+                "error must name the missing shard path: {message}"
+            );
+            assert!(
+                message.contains("GGUF shard 3 of 4 (`resolutions-1024-1536`"),
+                "error must name the shard role: {message}"
+            );
+        }
+
+        // Cascade with base + 1024 but no 512 shard fails naming split 2.
+        for (pipeline_type, mode) in [
+            (Trellis2PipelineType::Cascade1024, "1024_cascade"),
+            (Trellis2PipelineType::Cascade1536, "1536_cascade"),
+        ] {
+            let error = base_1024
+                .validate_run_shards(&pipeline_options(pipeline_type))
+                .expect_err("cascade requires the 512 shard");
+            let message = error.to_string();
+            assert!(
+                message.contains(&format!("TRELLIS.2 pipeline `{mode}`")),
+                "error must name the requested mode: {message}"
+            );
+            assert!(
+                message.contains("-00002-of-00004.gguf"),
+                "error must name the missing shard path: {message}"
+            );
+            assert!(
+                message.contains("GGUF shard 2 of 4 (`512`"),
+                "error must name the shard role: {message}"
+            );
+        }
+
+        // A package with base + 512 + 1024 present (shape_enc absent) serves
+        // every image-to-3D pipeline; validate_run_shards never requires the
+        // texture-mesh shard.
+        let base_512_1024 = sharded_test_pipeline_with_splits(&[0, 1, 2]);
+        for pipeline_type in [
+            Trellis2PipelineType::R512,
+            Trellis2PipelineType::R1024,
+            Trellis2PipelineType::Cascade1024,
+            Trellis2PipelineType::Cascade1536,
+        ] {
+            base_512_1024
+                .validate_run_shards(&pipeline_options(pipeline_type))
+                .unwrap_or_else(|error| {
+                    panic!("{pipeline_type:?} must not require shape_enc: {error}")
+                });
+        }
+
+        // Legacy monolithic GGUF / safetensors packages (no shard set) and
+        // pipelines without loaded weights pass every variant unchanged.
+        let mut legacy = sharded_test_pipeline();
+        legacy.weights.as_mut().expect("weights").shards = None;
+        for pipeline_type in [
+            Trellis2PipelineType::R512,
+            Trellis2PipelineType::R1024,
+            Trellis2PipelineType::Cascade1024,
+            Trellis2PipelineType::Cascade1536,
+        ] {
+            legacy
+                .validate_run_shards(&pipeline_options(pipeline_type))
+                .expect("legacy weights have no shard requirements");
+            residency_test_pipeline()
+                .validate_run_shards(&pipeline_options(pipeline_type))
+                .expect("no weights loaded passes shard validation");
+        }
+    }
+
+    /// A sharded pipeline routes stage prefixes through the shard set: a
+    /// present prefix opens its shard path (the missing file surfaces an
+    /// open error naming that shard), while an absent prefix fails in
+    /// `ensure_prefix_available` naming the stage and the missing shard.
+    #[test]
+    fn stage_var_builder_routes_sharded_prefixes() {
+        let pipeline = sharded_test_pipeline_with_splits(&[0, 1]);
+
+        let open_error = pipeline
+            .stage_var_builder("shape_dit_512", &Device::Cpu)
+            .err()
+            .expect("shard file does not exist");
+        let open_message = open_error.to_string();
+        assert!(
+            open_message.contains("failed to open TRELLIS.2 shard `shape_dit_512`"),
+            "present prefix must route to its shard file: {open_message}"
+        );
+        assert!(
+            open_message.contains("00002-of-00004"),
+            "routed shard path must be named: {open_message}"
+        );
+
+        let missing_error = pipeline
+            .stage_var_builder("shape_dit_1024", &Device::Cpu)
+            .err()
+            .expect("split 2 is absent");
+        let missing_message = missing_error.to_string();
+        assert!(
+            missing_message.contains("TRELLIS.2 stage `shape_dit_1024`"),
+            "missing prefix error must name the requested stage: {missing_message}"
+        );
+        assert!(
+            missing_message.contains("00003-of-00004"),
+            "missing prefix error must name the missing shard: {missing_message}"
+        );
     }
 
     /// Dense DiT stages load F16 on every GPU backend (CUDA/Vulkan/WGPU);

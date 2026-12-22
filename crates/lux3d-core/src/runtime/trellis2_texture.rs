@@ -96,12 +96,13 @@
 //! The encoder is resolved from, in order: the standalone raw checkpoint
 //! `ckpts/shape_enc_next_dc_f16c32_fp16.safetensors` under the model dir, an
 //! `external/shape_enc/model.safetensors` sidecar, `shape_enc.*` keys in a
-//! merged canonical safetensors package, or `shape_enc.*` tensors embedded in
-//! a standalone `model.gguf` ([`load_trellis2_shape_encoder_from_model_assets`],
+//! merged canonical safetensors package, `shape_enc.*` tensors embedded in
+//! a standalone `model.gguf`, or the `shape_enc` shard (shard 4) of a sharded
+//! GGUF set ([`load_trellis2_shape_encoder_from_model_assets`],
 //! [`Trellis2Pipeline::load_shape_encoder`]).
 
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use candle_core::{DType, Device, Tensor};
 
@@ -121,7 +122,10 @@ use crate::geometry::{
     mesh_to_flexible_dual_grid,
 };
 use crate::preprocess::{Trellis2Preprocess, resize_lanczos_u8};
-use crate::weights::{ModelAssetOptions, VarBuilder, is_gguf_path, load_canonical_weights};
+use crate::weights::{
+    CanonicalWeightSetPaths, GGUF_FILENAME, ModelAssetOptions, VarBuilder, is_gguf_path,
+    load_canonical_weights, parse_shard_filename,
+};
 use crate::{ModelFamily, Result};
 
 /// Raw shape-SLAT encoder checkpoint path relative to the TRELLIS.2 model
@@ -618,8 +622,39 @@ fn safetensors_header_keys(path: &Path) -> Result<Vec<String>> {
         .unwrap_or_default())
 }
 
+/// Parse a split-GGUF file name of the form
+/// `<prefix>-<split_no:05>-of-<split_count:05>.gguf` (hyphens allowed in
+/// `prefix`). Returns the 0-based split index and the declared shard count.
+fn parse_split_gguf_name(name: &str) -> Option<(u16, u16)> {
+    parse_shard_filename(Path::new(name)).map(|(_, split_no, split_count)| (split_no, split_count))
+}
+
+fn is_split_gguf_path(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| parse_split_gguf_name(name).is_some())
+}
+
+/// True when `dir` holds a canonical GGUF package the weights loader
+/// understands: a legacy `model.gguf` or split-GGUF shard files. Raw model
+/// dirs (stage/external sidecar only) return `false` so the raw-dir
+/// precedence and its clear missing-checkpoint error stay unchanged.
+fn directory_has_canonical_gguf(dir: &Path) -> bool {
+    if dir.join(GGUF_FILENAME).is_file() {
+        return true;
+    }
+    std::fs::read_dir(dir)
+        .map(|entries| {
+            entries
+                .flatten()
+                .any(|entry| is_split_gguf_path(&entry.path()) && entry.path().is_file())
+        })
+        .unwrap_or(false)
+}
+
 /// Load the shape SLAT encoder from a standalone stage file or a merged
-/// canonical package file. `pub(super)` core shared by
+/// canonical package file (legacy safetensors/standalone GGUF or a sharded
+/// GGUF `shape_enc` shard). `pub(super)` core shared by
 /// [`load_trellis2_shape_encoder_from_model_assets`] and
 /// [`Trellis2Pipeline::load_shape_encoder`].
 pub(super) fn shape_encoder_from_paths(
@@ -647,13 +682,18 @@ pub(super) fn shape_encoder_from_paths(
     if let Some(file) = canonical_file {
         if file.is_file() {
             if is_gguf_path(file) {
+                let gguf_kind = if is_split_gguf_path(file) {
+                    "sharded GGUF shard"
+                } else {
+                    "standalone GGUF"
+                };
                 // Standalone GGUFs written after the shape-encoder packaging
                 // change embed the stage under `shape_enc.`. Older GGUF
                 // packages do not, so probe for the root tensor first.
                 let vb = VarBuilder::from_gguf(file, DType::F32, device).map_err(|source| {
                     Lux3dError::CanonicalWeightsValidation {
                         message: format!(
-                            "failed to open the TRELLIS.2 GGUF weights for the shape \
+                            "failed to open the TRELLIS.2 {gguf_kind} weights for the shape \
                              encoder: {source}"
                         ),
                     }
@@ -665,8 +705,8 @@ pub(super) fn shape_encoder_from_paths(
                     )
                     .map_err(|source| Lux3dError::CanonicalWeightsValidation {
                         message: format!(
-                            "failed to load the TRELLIS.2 shape encoder from the standalone \
-                             GGUF `{}`: {source}",
+                            "failed to load the TRELLIS.2 shape encoder from the {gguf_kind} \
+                             `{}`: {source}",
                             file.display()
                         ),
                     });
@@ -705,23 +745,100 @@ pub(super) fn shape_encoder_from_paths(
             }
         }
     }
+    let shard_note = canonical_file
+        .filter(|file| is_split_gguf_path(file))
+        .map(|file| {
+            format!(
+                "; the resolved sharded GGUF shard `{}` carries no `shape_enc.*` tensors \
+                 (write the shard set with a `shape_enc` merge source)",
+                file.display()
+            )
+        })
+        .unwrap_or_default();
     Err(Lux3dError::ModelAssetResolution {
         message: format!(
             "the TRELLIS.2 shape encoder checkpoint `{TRELLIS2_SHAPE_ENC_STAGE_REL}` is \
              unavailable: pass a model dir containing it or a standalone GGUF with \
              `shape_enc.*` tensors; searched a standalone stage file, an external \
              `external/shape_enc/model.safetensors` sidecar, the merged safetensors/GGUF \
-             canonical package, and the standalone GGUF for `shape_enc.` keys"
+             canonical package, and the standalone GGUF for `shape_enc.` keys{shard_note}"
         ),
     })
+}
+
+/// Resolve the canonical package file that carries the shape encoder: the
+/// `shape_enc` shard (shard 4) for a sharded GGUF set, else the legacy
+/// canonical file (merged safetensors or standalone `model.gguf`).
+fn canonical_shape_encoder_file(weights: &CanonicalWeightSetPaths) -> Result<PathBuf> {
+    if let Some(shards) = &weights.shards {
+        let shard = shards.ensure_prefix_available("shape_enc", "TRELLIS.2 `--texture-mesh`")?;
+        return Ok(shard.path.clone());
+    }
+    Ok(weights.canonical_file.clone())
+}
+
+/// External shape-encoder sidecar beside the package's canonical/first-split
+/// weight file (`external/shape_enc/model.safetensors`). Shared by the
+/// runtime loader and shard validation so both use the same precedence.
+fn shape_encoder_external_sidecar(canonical_file: &Path) -> Option<PathBuf> {
+    canonical_file
+        .parent()
+        .map(|dir| dir.join(TRELLIS2_SHAPE_ENC_EXTERNAL_REL))
+        .filter(|file| file.is_file())
+}
+
+/// Resolve the shape-encoder source paths for resolved weights: the external
+/// `external/shape_enc/model.safetensors` sidecar beside the canonical /
+/// first-split file takes precedence over the canonical package or the
+/// `shape_enc` shard (shard 4), matching `Trellis2Pipeline::load_shape_encoder`
+/// and shard validation.
+fn shape_encoder_files_for_weights(
+    weights: &CanonicalWeightSetPaths,
+) -> Result<(Option<PathBuf>, Option<PathBuf>)> {
+    if let Some(external) = shape_encoder_external_sidecar(&weights.canonical_file) {
+        return Ok((Some(external), None));
+    }
+    Ok((None, Some(canonical_shape_encoder_file(weights)?)))
+}
+
+/// Validate a sharded GGUF set against a texturing request. Every
+/// `--texture-mesh` run needs `shape_enc` (shard 4) unless the external
+/// `external/shape_enc/model.safetensors` sidecar sits beside the first split
+/// (which `load_shape_encoder` prefers); resolution 512 needs `tex_dit_512`
+/// (shard 2) and resolutions above 512 need `tex_dit_1024` (shard 3).
+fn validate_texturing_shard_set(
+    weights: &CanonicalWeightSetPaths,
+    options: &Trellis2TexturingOptions,
+) -> Result<()> {
+    let shards = weights
+        .shards
+        .as_ref()
+        .ok_or_else(|| Lux3dError::InvalidInput("sharded GGUF validation requires shards"))?;
+    let has_external_shape_enc = shape_encoder_external_sidecar(&weights.canonical_file).is_some();
+    if !has_external_shape_enc {
+        shards.ensure_prefix_available("shape_enc", "TRELLIS.2 `--texture-mesh`")?;
+    }
+    if options.resolution > 512 {
+        shards.ensure_prefix_available(
+            "tex_dit_1024",
+            &format!(
+                "TRELLIS.2 `--texture-mesh` at resolution {}",
+                options.resolution
+            ),
+        )?;
+    } else {
+        shards.ensure_prefix_available("tex_dit_512", "TRELLIS.2 `--texture-mesh`")?;
+    }
+    Ok(())
 }
 
 /// Load the shape SLAT encoder from the TRELLIS.2 model assets: a
 /// standalone `ckpts/shape_enc_next_dc_f16c32_fp16.safetensors` under
 /// `options.canonical_dir` when present (the raw `TRELLIS.2-4B` model dir
 /// layout), else `shape_enc.*` keys in the resolved canonical package's
-/// merged safetensors file or embedded `shape_enc.*` tensors in a standalone
-/// GGUF. Errors with a clear message when none exists.
+/// merged safetensors file, embedded `shape_enc.*` tensors in a standalone
+/// GGUF, or the `shape_enc` shard of a sharded GGUF set. Errors with a clear
+/// message when none exists.
 pub fn load_trellis2_shape_encoder_from_model_assets(
     options: &ModelAssetOptions,
     device: &Device,
@@ -730,19 +847,28 @@ pub fn load_trellis2_shape_encoder_from_model_assets(
         Some(dir) if dir.is_dir() => {
             let stage = dir.join(TRELLIS2_SHAPE_ENC_STAGE_REL);
             let external = dir.join(TRELLIS2_SHAPE_ENC_EXTERNAL_REL);
-            let stage = if stage.is_file() {
-                Some(stage)
+            if stage.is_file() {
+                (Some(stage), None)
+            } else if external.is_file() {
+                (Some(external), None)
+            } else if directory_has_canonical_gguf(dir) {
+                let weights = load_canonical_weights(ModelFamily::Trellis2, options.clone())?;
+                shape_encoder_files_for_weights(&weights)?
             } else {
-                external.is_file().then_some(external)
-            };
-            (stage, None)
+                // Empty raw dir: preserve the clear shape_enc error.
+                (None, None)
+            }
+        }
+        Some(path) if path.is_file() && is_gguf_path(path) => {
+            let weights = load_canonical_weights(ModelFamily::Trellis2, options.clone())?;
+            shape_encoder_files_for_weights(&weights)?
         }
         Some(_) => (None, None),
         None => {
             // Resolve the canonical package the same way the pipeline does
             // (cache dir / download), then look for the stage in it.
             let weights = load_canonical_weights(ModelFamily::Trellis2, options.clone())?;
-            (None, Some(weights.canonical_file.clone()))
+            shape_encoder_files_for_weights(&weights)?
         }
     };
     shape_encoder_from_paths(stage_file.as_deref(), canonical_file.as_deref(), device)
@@ -766,16 +892,28 @@ impl Trellis2Pipeline {
                 shape_encoder_from_paths(Some(&file), None, device)
             }
             (None, Some(weights)) => {
-                let external = weights
-                    .canonical_file
-                    .parent()
-                    .map(|dir| dir.join(TRELLIS2_SHAPE_ENC_EXTERNAL_REL))
-                    .filter(|file| file.is_file());
-                shape_encoder_from_paths(external.as_deref(), Some(&weights.canonical_file), device)
+                let (stage_file, canonical_file) = shape_encoder_files_for_weights(weights)?;
+                shape_encoder_from_paths(stage_file.as_deref(), canonical_file.as_deref(), device)
             }
             (None, None) => Err(Lux3dError::InvalidInput(
                 "Trellis2Pipeline has no weights loaded",
             )),
+        }
+    }
+
+    /// Fail fast when the resolved sharded GGUF set lacks a shard this
+    /// texturing run needs, before any mesh/image preprocessing runs:
+    /// `shape_enc` (shard 4) for every `--texture-mesh` run unless an
+    /// external `external/shape_enc/model.safetensors` sidecar sits beside the
+    /// first split, `tex_dit_512` (shard 2) at resolution 512, and
+    /// `tex_dit_1024` (shard 3) above 512. Legacy and raw-dir pipelines have
+    /// no shard set and return `Ok`.
+    fn validate_texturing_shards(&self, options: &Trellis2TexturingOptions) -> Result<()> {
+        match self.weights.as_ref() {
+            Some(weights) if weights.shards.is_some() => {
+                validate_texturing_shard_set(weights, options)
+            }
+            _ => Ok(()),
         }
     }
 
@@ -811,6 +949,7 @@ impl Trellis2Pipeline {
         device: &Device,
     ) -> Result<Trellis2TexturingOutput> {
         options.validate()?;
+        self.validate_texturing_shards(options)?;
         if vertices.is_empty() || vertices.len() % 3 != 0 {
             return Err(Lux3dError::InvalidInput(
                 "Trellis2 texturing mesh vertices must be a non-empty [V, 3] buffer",
@@ -1067,6 +1206,7 @@ impl Trellis2Pipeline {
         device: &Device,
     ) -> Result<Trellis2TexturingOutput> {
         options.validate()?;
+        self.validate_texturing_shards(options)?;
         let (raw, inner) = if options.preprocess_image {
             let crop = self
                 .preprocess
@@ -1189,7 +1329,19 @@ fn prepared_without_preprocess(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
+    use candle_core::quantized::{GgmlDType, QTensor, gguf_file};
+
     use super::*;
+    use crate::weights::shards::{
+        GGUF_SHARD_OPTIONAL_KEY, GGUF_SHARD_PLAN_KEY, GGUF_SHARD_PREFIXES_KEY, GGUF_SHARD_ROLE_KEY,
+        GGUF_SPLIT_COUNT_KEY, GGUF_SPLIT_NO_KEY, GGUF_SPLIT_TENSORS_COUNT_KEY,
+    };
+    use crate::weights::{
+        CanonicalWeightsManifest, GGUF_FAMILY_KEY, GGUF_RESOLVED_CONFIG_KEY, Trellis2ShardPlan,
+        WeightShard, WeightShardSet,
+    };
 
     /// The reference app radio offers exactly 512/1024/1536
     /// (`app_texturing.py:101`); `validate` must accept those and reject
@@ -1413,5 +1565,421 @@ mod tests {
             error.to_string().contains("two values per face corner"),
             "unexpected message: {error}"
         );
+    }
+
+    fn canonical_shard(split_no: u16, split_count: u16) -> WeightShard {
+        let plan = Trellis2ShardPlan::canonical();
+        let spec = plan.spec(split_no).expect("canonical split spec");
+        WeightShard {
+            split_no: spec.split_no,
+            role: spec.role.clone(),
+            optional: spec.optional,
+            prefixes: spec.prefixes.clone(),
+            path: PathBuf::from(format!(
+                "trellis2-test-{:05}-of-{:05}.gguf",
+                split_no + 1,
+                split_count
+            )),
+            tensor_count: 1,
+            dtype_histogram: BTreeMap::new(),
+        }
+    }
+
+    fn canonical_weight_paths(
+        shards: Option<Vec<WeightShard>>,
+        split_count: u16,
+    ) -> CanonicalWeightSetPaths {
+        let declared_tensor_count = shards
+            .as_ref()
+            .map(|shards| shards.iter().map(|shard| shard.tensor_count).sum())
+            .unwrap_or(0);
+        let canonical_file = shards
+            .as_ref()
+            .and_then(|shards| shards.first())
+            .map(|shard| shard.path.clone())
+            .unwrap_or_else(|| PathBuf::from("trellis2-legacy.gguf"));
+        let shards = shards.map(|shards| WeightShardSet {
+            plan: Trellis2ShardPlan::canonical(),
+            split_count,
+            declared_tensor_count,
+            shards,
+        });
+        CanonicalWeightSetPaths {
+            manifest: CanonicalWeightsManifest {
+                family: ModelFamily::Trellis2,
+                variant: None,
+                normalizer_version: 0,
+                raw_files: Box::default(),
+                canonical_file: "trellis2.gguf".to_string(),
+                resolved_config_file: "trellis2.gguf".to_string(),
+                tensor_count: declared_tensor_count,
+                dtype_histogram: BTreeMap::new(),
+                source_checksums: BTreeMap::new(),
+            },
+            canonical_file,
+            resolved_config_file: PathBuf::from("resolved_config.json"),
+            manifest_file: PathBuf::from("manifest.json"),
+            checksums_file: PathBuf::from("checksums.json"),
+            embedded_resolved_config: None,
+            shards,
+        }
+    }
+
+    /// Split-GGUF file names parse even with hyphenated prefixes; shard
+    /// routing keys off the same `<prefix>-NNNNN-of-NNNNN.gguf` convention as
+    /// the weights loader.
+    #[test]
+    fn split_gguf_names_parse_with_hyphenated_prefixes() {
+        assert_eq!(
+            parse_split_gguf_name("trellis2-f16-00001-of-00003.gguf"),
+            Some((0, 3))
+        );
+        assert_eq!(
+            parse_split_gguf_name("trellis2-q8_0-name-00003-of-00003.gguf"),
+            Some((2, 3))
+        );
+        assert_eq!(parse_split_gguf_name("model.gguf"), None);
+        assert_eq!(parse_split_gguf_name("prefix-00000-of-00003.gguf"), None);
+        assert_eq!(parse_split_gguf_name("prefix-00004-of-00003.gguf"), None);
+        assert_eq!(parse_split_gguf_name("prefix-1-of-3.gguf"), None);
+        assert!(is_split_gguf_path(Path::new(
+            "trellis2-f16-00002-of-00003.gguf"
+        )));
+        assert!(!is_split_gguf_path(Path::new("model.gguf")));
+    }
+
+    /// Shard 4 routing: a 4-shard set resolves `shape_enc` to the shard-4
+    /// path; a legacy package (no shard set) keeps `canonical_file`.
+    #[test]
+    fn shape_encoder_file_resolves_to_shard_four() {
+        let shards = vec![
+            canonical_shard(0, 4),
+            canonical_shard(1, 4),
+            canonical_shard(2, 4),
+            canonical_shard(3, 4),
+        ];
+        let expected = shards[3].path.clone();
+        let weights = canonical_weight_paths(Some(shards), 4);
+        assert_eq!(
+            canonical_shape_encoder_file(&weights).expect("shape_enc shard"),
+            expected
+        );
+
+        let legacy = canonical_weight_paths(None, 0);
+        assert_eq!(
+            canonical_shape_encoder_file(&legacy).expect("legacy canonical file"),
+            PathBuf::from("trellis2-legacy.gguf")
+        );
+    }
+
+    /// `--texture-mesh` requires shard 4 (`shape_enc`) at every resolution,
+    /// shard 2 (`tex_dit_512`) at 512 and shard 3 (`tex_dit_1024`) above 512;
+    /// missing-shard errors name the requested mode and expected shard file.
+    #[test]
+    fn texturing_shard_validation_fails_fast_and_names_mode() {
+        let four = canonical_weight_paths(
+            Some(vec![
+                canonical_shard(0, 4),
+                canonical_shard(1, 4),
+                canonical_shard(2, 4),
+                canonical_shard(3, 4),
+            ]),
+            4,
+        );
+        for resolution in [512_u32, 1024, 1536] {
+            let options = Trellis2TexturingOptions {
+                resolution,
+                ..Default::default()
+            };
+            validate_texturing_shard_set(&four, &options)
+                .unwrap_or_else(|error| panic!("resolution {resolution}: {error}"));
+        }
+
+        // Three-shard package (base + 512 + 1024, no shape_enc): every
+        // --texture-mesh resolution fails fast naming the requested feature
+        // and missing shard 4; shorter packages still name the canonical
+        // 4-shard filename.
+        let three = canonical_weight_paths(
+            Some(vec![
+                canonical_shard(0, 3),
+                canonical_shard(1, 3),
+                canonical_shard(2, 3),
+            ]),
+            3,
+        );
+        for resolution in [512_u32, 1024, 1536] {
+            let options = Trellis2TexturingOptions {
+                resolution,
+                ..Default::default()
+            };
+            let error = validate_texturing_shard_set(&three, &options)
+                .expect_err("missing shape_enc shard must fail")
+                .to_string();
+            assert!(error.contains("TRELLIS.2 `--texture-mesh`"), "{error}");
+            assert!(error.contains("shape_enc"), "{error}");
+            assert!(error.contains("GGUF shard 4 of 4"), "{error}");
+            assert!(error.contains("-00004-of-00004.gguf"), "{error}");
+            assert!(!error.contains("4 of 3"), "{error}");
+        }
+        let error = canonical_shape_encoder_file(&three)
+            .expect_err("missing shape_enc shard must fail")
+            .to_string();
+        assert!(error.contains("TRELLIS.2 `--texture-mesh`"), "{error}");
+        assert!(error.contains("shape_enc"), "{error}");
+        assert!(error.contains("GGUF shard 4 of 4"), "{error}");
+        assert!(!error.contains("4 of 3"), "{error}");
+
+        // Missing shard 2 (tex_dit_512): 1024/1536 still work, 512 fails
+        // fast naming the requested mode and missing shard 2.
+        let missing_512 = canonical_weight_paths(
+            Some(vec![
+                canonical_shard(0, 4),
+                canonical_shard(2, 4),
+                canonical_shard(3, 4),
+            ]),
+            4,
+        );
+        for resolution in [1024_u32, 1536] {
+            let options = Trellis2TexturingOptions {
+                resolution,
+                ..Default::default()
+            };
+            validate_texturing_shard_set(&missing_512, &options)
+                .unwrap_or_else(|error| panic!("resolution {resolution}: {error}"));
+        }
+        let error = validate_texturing_shard_set(
+            &missing_512,
+            &Trellis2TexturingOptions {
+                resolution: 512,
+                ..Default::default()
+            },
+        )
+        .expect_err("missing tex_dit_512 shard must fail")
+        .to_string();
+        assert!(error.contains("TRELLIS.2 `--texture-mesh`"), "{error}");
+        assert!(error.contains("tex_dit_512"), "{error}");
+        assert!(error.contains("GGUF shard 2"), "{error}");
+        assert!(error.contains("-00002-of-00004.gguf"), "{error}");
+
+        // Missing shard 3 (tex_dit_1024): 512 still works, 1024/1536 fail
+        // fast naming the requested resolution and missing shard 3.
+        let missing_1024 = canonical_weight_paths(
+            Some(vec![
+                canonical_shard(0, 4),
+                canonical_shard(1, 4),
+                canonical_shard(3, 4),
+            ]),
+            4,
+        );
+        validate_texturing_shard_set(
+            &missing_1024,
+            &Trellis2TexturingOptions {
+                resolution: 512,
+                ..Default::default()
+            },
+        )
+        .expect("512 texture-mesh does not need tex_dit_1024");
+        for resolution in [1024_u32, 1536] {
+            let options = Trellis2TexturingOptions {
+                resolution,
+                ..Default::default()
+            };
+            let error = validate_texturing_shard_set(&missing_1024, &options)
+                .expect_err("missing tex_dit_1024 shard must fail")
+                .to_string();
+            assert!(error.contains("TRELLIS.2 `--texture-mesh`"), "{error}");
+            assert!(error.contains(&resolution.to_string()), "{error}");
+            assert!(error.contains("tex_dit_1024"), "{error}");
+            assert!(error.contains("GGUF shard 3"), "{error}");
+            assert!(error.contains("-00003-of-00004.gguf"), "{error}");
+        }
+    }
+
+    /// A two-shard package (base + 512, no shape_enc) with the external
+    /// `external/shape_enc/model.safetensors` sidecar beside the first split
+    /// accepts 512 texturing (the loader prefers the sidecar over shard 4)
+    /// while 1024 still requires shard 3 (`tex_dit_1024`). Without the sidecar
+    /// 512 fails naming shard 4.
+    #[test]
+    fn texturing_shard_validation_accepts_external_shape_enc_sidecar() {
+        let dir = std::env::temp_dir().join(format!(
+            "lux3d-trellis2-sidecar-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        let shard_path = |split_no: u16, split_count: u16| {
+            dir.join(format!(
+                "trellis2-test-{:05}-of-{:05}.gguf",
+                split_no + 1,
+                split_count
+            ))
+        };
+        let shard = |split_no: u16, split_count: u16| {
+            let mut shard = canonical_shard(split_no, split_count);
+            shard.path = shard_path(split_no, split_count);
+            shard
+        };
+        let options = |resolution: u32| Trellis2TexturingOptions {
+            resolution,
+            ..Default::default()
+        };
+
+        let two = canonical_weight_paths(Some(vec![shard(0, 2), shard(1, 2)]), 2);
+        // Without the sidecar, 512 must fail naming shard 4.
+        let error = validate_texturing_shard_set(&two, &options(512))
+            .expect_err("2-shard package without sidecar must require shard 4")
+            .to_string();
+        assert!(error.contains("TRELLIS.2 `--texture-mesh`"), "{error}");
+        assert!(error.contains("shape_enc"), "{error}");
+        assert!(error.contains("GGUF shard 4"), "{error}");
+        assert!(error.contains("-00004-of-00004.gguf"), "{error}");
+
+        // Create the external sidecar beside the first split.
+        let sidecar = dir.join(TRELLIS2_SHAPE_ENC_EXTERNAL_REL);
+        std::fs::create_dir_all(sidecar.parent().expect("sidecar parent"))
+            .expect("create sidecar dir");
+        std::fs::write(&sidecar, b"").expect("write sidecar");
+
+        validate_texturing_shard_set(&two, &options(512))
+            .expect("external shape_enc sidecar satisfies 512 texturing");
+        let error = validate_texturing_shard_set(&two, &options(1024))
+            .expect_err("missing tex_dit_1024 must still fail at 1024")
+            .to_string();
+        assert!(error.contains("TRELLIS.2 `--texture-mesh`"), "{error}");
+        assert!(error.contains("tex_dit_1024"), "{error}");
+        assert!(error.contains("GGUF shard 3"), "{error}");
+        assert!(error.contains("-00003-of-00004.gguf"), "{error}");
+
+        // Three-shard package (base + 512 + 1024) with the sidecar satisfies
+        // every resolution.
+        let three = canonical_weight_paths(Some(vec![shard(0, 3), shard(1, 3), shard(2, 3)]), 3);
+        for resolution in [512_u32, 1024, 1536] {
+            validate_texturing_shard_set(&three, &options(resolution))
+                .unwrap_or_else(|error| panic!("resolution {resolution}: {error}"));
+        }
+
+        // Skipping the shard-4 check must not skip the resolution shard
+        // requirement: a base-only package still needs shard 2 for 512.
+        let one = canonical_weight_paths(Some(vec![shard(0, 1)]), 1);
+        let error = validate_texturing_shard_set(&one, &options(512))
+            .expect_err("missing tex_dit_512 must fail at 512")
+            .to_string();
+        assert!(error.contains("tex_dit_512"), "{error}");
+        assert!(error.contains("GGUF shard 2"), "{error}");
+        assert!(error.contains("-00002-of-00004.gguf"), "{error}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn write_minimal_sharded_gguf(dir: &Path) -> PathBuf {
+        let plan = Trellis2ShardPlan::canonical();
+        let spec = plan.spec(0).expect("base spec");
+        let plan_json = plan.to_json().unwrap();
+        let path = dir.join("trellis2-test-00001-of-00001.gguf");
+        let metadata = vec![
+            (GGUF_SPLIT_NO_KEY, gguf_file::Value::U16(0)),
+            (GGUF_SPLIT_COUNT_KEY, gguf_file::Value::U16(1)),
+            (GGUF_SPLIT_TENSORS_COUNT_KEY, gguf_file::Value::I32(1)),
+            (
+                GGUF_SHARD_ROLE_KEY,
+                gguf_file::Value::String(spec.role.clone()),
+            ),
+            (
+                GGUF_SHARD_OPTIONAL_KEY,
+                gguf_file::Value::Bool(spec.optional),
+            ),
+            (
+                GGUF_SHARD_PREFIXES_KEY,
+                gguf_file::Value::Array(
+                    spec.prefixes
+                        .iter()
+                        .map(|prefix| gguf_file::Value::String(prefix.clone()))
+                        .collect(),
+                ),
+            ),
+            (
+                "general.architecture",
+                gguf_file::Value::String("trellis2".to_string()),
+            ),
+            (
+                GGUF_FAMILY_KEY,
+                gguf_file::Value::String("trellis2".to_string()),
+            ),
+            (
+                GGUF_RESOLVED_CONFIG_KEY,
+                gguf_file::Value::String(r#"{"hidden_size":32}"#.to_string()),
+            ),
+            (GGUF_SHARD_PLAN_KEY, gguf_file::Value::String(plan_json)),
+        ];
+        let metadata_refs: Vec<(&str, &gguf_file::Value)> =
+            metadata.iter().map(|(key, value)| (*key, value)).collect();
+        let tensor = Tensor::zeros((2, 2), DType::F32, &Device::Cpu).unwrap();
+        let qtensor = QTensor::quantize(&tensor, GgmlDType::F16).unwrap();
+        let tensor_refs = vec![("image_cond.embed.weight", &qtensor)];
+        let mut file = std::fs::File::create(&path).unwrap();
+        gguf_file::write(&mut file, &metadata_refs, &tensor_refs).unwrap();
+        drop(file);
+        path
+    }
+
+    /// The public shape-encoder loader honors the external
+    /// `external/shape_enc/model.safetensors` sidecar beside an explicit
+    /// first-split path and for cache-only resolution, matching
+    /// `Trellis2Pipeline::load_shape_encoder` and shard validation.
+    #[test]
+    fn shape_encoder_model_assets_prefers_external_sidecar() {
+        let dir = std::env::temp_dir().join(format!(
+            "lux3d-trellis2-sidecar-load-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let device = Device::Cpu;
+
+        // Explicit first split path: sidecar beside the first split wins.
+        let first_split = write_minimal_sharded_gguf(&dir);
+        let sidecar = dir.join(TRELLIS2_SHAPE_ENC_EXTERNAL_REL);
+        std::fs::create_dir_all(sidecar.parent().unwrap()).unwrap();
+        std::fs::write(&sidecar, b"").unwrap();
+        let options = ModelAssetOptions {
+            canonical_dir: Some(first_split),
+            cache_dir: None,
+        };
+        let error = load_trellis2_shape_encoder_from_model_assets(&options, &device)
+            .expect_err("empty sidecar is not a valid safetensors file")
+            .to_string();
+        assert!(error.contains(&sidecar.display().to_string()), "{error}");
+        assert!(!error.contains("shard 4 of 4"), "{error}");
+        assert!(!error.contains("-00004-of-00004.gguf"), "{error}");
+
+        // Cache-only resolution (`canonical_dir: None`) uses the same
+        // precedence for the resolved package's first split.
+        let cache_root = dir.join("cache");
+        let package_dir = cache_root.join(ModelFamily::Trellis2.as_str());
+        std::fs::create_dir_all(&package_dir).unwrap();
+        let _ = write_minimal_sharded_gguf(&package_dir);
+        let package_sidecar = package_dir.join(TRELLIS2_SHAPE_ENC_EXTERNAL_REL);
+        std::fs::create_dir_all(package_sidecar.parent().unwrap()).unwrap();
+        std::fs::write(&package_sidecar, b"").unwrap();
+        let options = ModelAssetOptions {
+            canonical_dir: None,
+            cache_dir: Some(cache_root),
+        };
+        let error = load_trellis2_shape_encoder_from_model_assets(&options, &device)
+            .expect_err("empty sidecar is not a valid safetensors file")
+            .to_string();
+        assert!(
+            error.contains(&package_sidecar.display().to_string()),
+            "{error}"
+        );
+        assert!(!error.contains("shard 4 of 4"), "{error}");
+        assert!(!error.contains("-00004-of-00004.gguf"), "{error}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
