@@ -23,7 +23,9 @@
 //!   buffers (no HashMap iteration order leaks into any output, and the
 //!   simplifier is the deterministic CuMesh QEM port in `geometry::qem`).
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashSet, VecDeque};
+
+use rustc_hash::FxHashMap;
 
 /// Result of an edit that may add, drop, or reorder vertices.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -104,13 +106,14 @@ pub fn remove_duplicate_faces(vertices_len: usize, faces: &[u32]) -> Vec<u32> {
 /// masks loops with `LessThanOp`).
 ///
 /// A boundary edge is an undirected vertex pair used by exactly one face;
-/// boundary edges are chained into loops by following their winding. Each
-/// closed loop with at least 3 edges and an unambiguous walk (exactly one
-/// unused outgoing boundary edge at every step and no repeated vertices, i.e.
-/// the boundary is not pinched through a non-manifold vertex) whose total
-/// edge length fits the threshold is closed: 3-edge loops with a single
-/// triangle, larger loops by adding one centroid vertex per loop and fanning
-/// the loop edges onto it (which also handles non-planar loops).
+/// boundary edges are joined into components through manifold boundary
+/// vertices, matching CuMesh `get_boundary_loops`. Each component whose edges
+/// all have a same-component peer at both endpoints and whose total edge
+/// length fits the threshold `< max_hole_perimeter` is closed: directed
+/// 3-edge loops become one reversed triangle, other holes get a centroid
+/// vertex (mean of boundary-edge midpoints) and a reversed fan. Non-directed
+/// loop components are also closed unless every emitted cap triangle opposes
+/// its owning face (a complete two-sided sheet, not a hole).
 ///
 /// **Virtual vertices:** this function's return type carries faces only. Any
 /// newly added centroid vertex is referred to by an index `>=` the input
@@ -128,6 +131,21 @@ pub fn fill_holes(vertices: &[f32], faces: &[u32], max_hole_perimeter: f32) -> V
 /// Returns `(vertices, faces)` where `vertices` is the input vertex buffer
 /// with one centroid appended per filled loop (in fill order) and `faces`
 /// indexes into that extended buffer.
+///
+/// Boundary-loop selection follows the official CuMesh `fill_holes` /
+/// `get_boundary_loops` semantics: boundary edges are the undirected vertex
+/// pairs used by exactly one face; boundary edges are joined into components
+/// through manifold boundary vertices (a vertex with at most two boundary
+/// edges and no incident edge shared by more than two faces). A component is
+/// a loop when every one of its boundary edges has another boundary edge of
+/// the same component at each endpoint. Loops with perimeter (strictly) below
+/// `max_hole_perimeter` are closed: 3-edge loops whose boundary edges form a
+/// consistent directed cycle become a single reversed triangle, larger loops
+/// get one centroid vertex (the mean of the boundary edge midpoints) and a
+/// reversed fan; non-directed loop components are closed too unless every
+/// emitted cap normal opposes the owning face (a complete two-sided sheet is
+/// skipped). After that, the welded geometric pass closes remaining
+/// position-welded pinholes.
 pub fn fill_holes_with_centroids(
     vertices: &[f32],
     faces: &[u32],
@@ -136,7 +154,7 @@ pub fn fill_holes_with_centroids(
     let vertex_count = vertices.len() / 3;
     let vertex_count_u32 = vertex_count as u32;
     let mut valid_faces: Vec<[u32; 3]> = Vec::with_capacity(faces.len() / 3);
-    let mut edge_count: HashMap<[u32; 2], u32> = HashMap::new();
+    let mut edge_count: FxHashMap<[u32; 2], u32> = FxHashMap::default();
     for face in faces.chunks_exact(3) {
         let (a, b, c) = (face[0], face[1], face[2]);
         let in_range = a < vertex_count_u32 && b < vertex_count_u32 && c < vertex_count_u32;
@@ -150,136 +168,234 @@ pub fn fill_holes_with_centroids(
         }
     }
 
-    // Directed boundary edges (their undirected edge has exactly one incident
-    // face), grouped by source vertex in face-scan order.
-    let mut outgoing: HashMap<u32, Vec<u32>> = HashMap::new();
-    let mut boundary_dirs: Vec<(u32, u32)> = Vec::new();
-    for face in &valid_faces {
-        for (a, b) in [(face[0], face[1]), (face[1], face[2]), (face[2], face[0])] {
-            let key = if a <= b { [a, b] } else { [b, a] };
-            if edge_count[&key] == 1 {
-                boundary_dirs.push((a, b));
-                outgoing.entry(a).or_default().push(b);
-            }
-        }
-    }
-
     let mut new_vertices = vertices.to_vec();
     let mut new_faces: Vec<u32> = Vec::with_capacity(valid_faces.len() * 3);
     for face in &valid_faces {
         new_faces.extend_from_slice(face);
     }
 
-    // Walk candidate loops from every unvisited boundary edge. A failed walk
-    // (pinched boundary, winding break) does not consume its edges: a later
-    // attempt starting elsewhere on the loop may still succeed. Successful
-    // walks commit their edges so each clean loop is filled exactly once.
-    let mut committed: HashSet<(u32, u32)> = HashSet::new();
-    for &(start, first_next) in &boundary_dirs {
-        if committed.contains(&(start, first_next)) {
-            continue;
-        }
-        // Walk the loop from the directed edge `start -> first_next`.
-        let mut walk_edges: Vec<(u32, u32)> = vec![(start, first_next)];
-        let mut walk_edge_set: HashSet<(u32, u32)> = [(start, first_next)].into_iter().collect();
-        let mut loop_vertices = vec![start, first_next];
-        let mut loop_vertex_set: HashSet<u32> = [start, first_next].into_iter().collect();
-        let mut valid_loop = true;
-        let mut cur = first_next;
-        while cur != start {
-            // Exactly one unused outgoing boundary edge must exist at `cur`;
-            // more means a pinched (non-manifold) boundary, none means a
-            // winding break. Either way the loop is not safely fillable.
-            let candidates: Vec<u32> = outgoing
-                .get(&cur)
-                .map(|nexts| {
-                    nexts
-                        .iter()
-                        .copied()
-                        .filter(|&next| !walk_edge_set.contains(&(cur, next)))
-                        .collect()
-                })
-                .unwrap_or_default();
-            if candidates.len() != 1 {
-                valid_loop = false;
-                break;
+    // ---- official boundary components -------------------------------------
+    struct BoundaryEdge {
+        from: u32,
+        to: u32,
+        normal: [f32; 3],
+    }
+    let mut boundary_edges: Vec<BoundaryEdge> = Vec::new();
+    let mut boundary_adj: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
+    let mut boundary_vertices: Vec<u32> = Vec::new();
+    let mut non_manifold_vertex = vec![false; vertex_count];
+    for face in &valid_faces {
+        let pa = vertex(vertices, face[0]);
+        let pb = vertex(vertices, face[1]);
+        let pc = vertex(vertices, face[2]);
+        let normal = cross(sub(pb, pa), sub(pc, pa));
+        for (a, b) in [(face[0], face[1]), (face[1], face[2]), (face[2], face[0])] {
+            let key = if a <= b { [a, b] } else { [b, a] };
+            let count = edge_count[&key];
+            if count > 2 {
+                non_manifold_vertex[a as usize] = true;
+                non_manifold_vertex[b as usize] = true;
             }
-            let next = candidates[0];
-            walk_edges.push((cur, next));
-            walk_edge_set.insert((cur, next));
-            if next == start {
-                break;
+            if count == 1 {
+                let index = boundary_edges.len() as u32;
+                boundary_edges.push(BoundaryEdge {
+                    from: a,
+                    to: b,
+                    normal,
+                });
+                for &v in &[a, b] {
+                    let entry = boundary_adj.entry(v).or_insert_with(|| {
+                        boundary_vertices.push(v);
+                        Vec::new()
+                    });
+                    entry.push(index);
+                }
             }
-            if !loop_vertex_set.insert(next) {
-                // The loop revisits a vertex (figure-eight pinch): skip.
-                valid_loop = false;
-                break;
+        }
+    }
+    let boundary_count = boundary_edges.len();
+    if boundary_count > 0 {
+        // Union boundary edges through manifold boundary vertices.
+        let mut parent: Vec<u32> = (0..boundary_count as u32).collect();
+        fn find(parent: &mut [u32], mut node: u32) -> u32 {
+            while parent[node as usize] != node {
+                parent[node as usize] = parent[parent[node as usize] as usize];
+                node = parent[node as usize];
             }
-            loop_vertices.push(next);
-            cur = next;
+            node
         }
-        if !valid_loop || loop_vertices.len() < 3 {
-            continue;
+        fn union(parent: &mut [u32], a: u32, b: u32) {
+            let root_a = find(parent, a);
+            let root_b = find(parent, b);
+            if root_a == root_b {
+                return;
+            }
+            if root_a < root_b {
+                parent[root_b as usize] = root_a;
+            } else {
+                parent[root_a as usize] = root_b;
+            }
         }
-        for edge in walk_edges {
-            committed.insert(edge);
+        for &v in &boundary_vertices {
+            if non_manifold_vertex[v as usize] {
+                continue;
+            }
+            let incident = &boundary_adj[&v];
+            // More than two boundary edges makes the vertex non-manifold
+            // (`vert_is_manifold` requires num_boundaries <= 2).
+            if incident.len() == 2 {
+                union(&mut parent, incident[0], incident[1]);
+            }
+        }
+        let mut root_comp: FxHashMap<u32, u32> = FxHashMap::default();
+        let mut edge_comp: Vec<u32> = vec![0; boundary_count];
+        let mut comp_count = 0u32;
+        for i in 0..boundary_count as u32 {
+            let root = find(&mut parent, i);
+            let comp = *root_comp.entry(root).or_insert_with(|| {
+                let id = comp_count;
+                comp_count += 1;
+                id
+            });
+            edge_comp[i as usize] = comp;
+        }
+        let mut comp_is_loop = vec![true; comp_count as usize];
+        for i in 0..boundary_count {
+            let comp = edge_comp[i];
+            if !comp_is_loop[comp as usize] {
+                continue;
+            }
+            let edge = &boundary_edges[i];
+            for &v in &[edge.from, edge.to] {
+                let has_peer = boundary_adj[&v]
+                    .iter()
+                    .any(|&j| j as usize != i && edge_comp[j as usize] == comp);
+                if !has_peer {
+                    comp_is_loop[comp as usize] = false;
+                    break;
+                }
+            }
+        }
+        let mut comp_edges: Vec<Vec<u32>> = vec![Vec::new(); comp_count as usize];
+        for i in 0..boundary_count {
+            comp_edges[edge_comp[i] as usize].push(i as u32);
         }
 
-        // Perimeter (including the closing edge) in loop order.
-        let n = loop_vertices.len();
-        let mut perimeter = 0.0f32;
-        for i in 0..n {
-            let a = vertex(vertices, loop_vertices[i]);
-            let b = vertex(vertices, loop_vertices[(i + 1) % n]);
-            perimeter += dist(a, b);
-        }
-        if perimeter >= max_hole_perimeter || perimeter.is_nan() {
-            continue;
-        }
+        for comp in 0..comp_count as usize {
+            if !comp_is_loop[comp] {
+                continue;
+            }
+            let edges_idx = &comp_edges[comp];
+            let n = edges_idx.len();
+            let mut perimeter = 0.0f32;
+            let mut midpoint_sum = [0.0f32; 3];
+            for &ei in edges_idx {
+                let edge = &boundary_edges[ei as usize];
+                let a = vertex(vertices, edge.from);
+                let b = vertex(vertices, edge.to);
+                perimeter += dist(a, b);
+                midpoint_sum[0] += (a[0] + b[0]) * 0.5;
+                midpoint_sum[1] += (a[1] + b[1]) * 0.5;
+                midpoint_sum[2] += (a[2] + b[2]) * 0.5;
+            }
+            if perimeter.is_nan() || perimeter >= max_hole_perimeter {
+                continue;
+            }
 
-        // Triangular holes close with a single triangle (reversed winding,
-        // no new vertex); larger loops get one centroid vertex per loop and
-        // a fan of the loop edges onto it. `new_vertices` already holds all
-        // input vertices, so the next free index is its length / 3.
-        if n == 3 {
-            new_faces.extend_from_slice(&[loop_vertices[0], loop_vertices[2], loop_vertices[1]]);
-            continue;
-        }
-        let centroid_index = (new_vertices.len() / 3) as u32;
-        let mut centroid = [0.0f32; 3];
-        for &v in &loop_vertices {
-            let p = vertex(vertices, v);
-            centroid[0] += p[0];
-            centroid[1] += p[1];
-            centroid[2] += p[2];
-        }
-        let centroid = [
-            centroid[0] / n as f32,
-            centroid[1] / n as f32,
-            centroid[2] / n as f32,
-        ];
-        new_vertices.extend_from_slice(&centroid);
+            // Walk the boundary edges as a consistently directed cycle when
+            // possible (the owning faces traverse the loop in one direction).
+            // Such a cycle lets a 3-edge hole close without a centroid.
+            let directed_order: Option<Vec<u32>> = {
+                let mut next_edge: FxHashMap<u32, u32> = FxHashMap::default();
+                let mut valid = true;
+                for &ei in edges_idx {
+                    let edge = &boundary_edges[ei as usize];
+                    if next_edge.insert(edge.from, ei).is_some() {
+                        valid = false;
+                        break;
+                    }
+                }
+                if valid {
+                    let start = edges_idx[0];
+                    let mut order = Vec::with_capacity(n);
+                    let mut current = start;
+                    for step in 0..n {
+                        order.push(current);
+                        let edge = &boundary_edges[current as usize];
+                        match next_edge.get(&edge.to) {
+                            Some(&next) => {
+                                if step + 1 < n && next == start {
+                                    valid = false;
+                                    break;
+                                }
+                                current = next;
+                            }
+                            None => {
+                                valid = false;
+                                break;
+                            }
+                        }
+                    }
+                    if valid && current == start && order.len() == n {
+                        Some(order)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
 
-        // Boundary directed edges run `loop_vertices[i] -> loop_vertices[i+1]`
-        // with the existing surface on their right; the fill triangles must
-        // traverse each shared edge the opposite way, hence the reversed fan
-        // `(next, cur, centroid)`.
-        for i in 0..n {
-            let cur = loop_vertices[i];
-            let next = loop_vertices[(i + 1) % n];
-            new_faces.extend_from_slice(&[next, cur, centroid_index]);
+            // A 3-edge directed cycle is the reversed single triangle (no new
+            // vertex).
+            if n == 3 {
+                if let Some(order) = &directed_order {
+                    let first = &boundary_edges[order[0] as usize];
+                    let second = &boundary_edges[order[1] as usize];
+                    new_faces.extend_from_slice(&[first.from, second.to, second.from]);
+                    continue;
+                }
+            }
+
+            let count_f = n as f32;
+            let centroid = [
+                midpoint_sum[0] / count_f,
+                midpoint_sum[1] / count_f,
+                midpoint_sum[2] / count_f,
+            ];
+            // Non-directed components have no consistent boundary winding to
+            // follow. Fill them like official CuMesh unless every emitted fan
+            // triangle opposes the face owning its boundary edge (a complete
+            // two-sided sheet with no hole, which the directed walk cannot
+            // see).
+            if directed_order.is_none() {
+                let cap_agrees = edges_idx.iter().any(|&ei| {
+                    let edge = &boundary_edges[ei as usize];
+                    let a = vertex(vertices, edge.from);
+                    let b = vertex(vertices, edge.to);
+                    // Emitted triangle is (to, from, centroid).
+                    let cap_normal = cross(sub(a, b), sub(centroid, b));
+                    dot(cap_normal, edge.normal) >= 0.0
+                });
+                if !cap_agrees {
+                    continue;
+                }
+            }
+            let centroid_index = (new_vertices.len() / 3) as u32;
+            new_vertices.extend_from_slice(&centroid);
+            for &ei in edges_idx {
+                let edge = &boundary_edges[ei as usize];
+                new_faces.extend_from_slice(&[edge.to, edge.from, centroid_index]);
+            }
         }
     }
 
-    // Second pass: geometric (position-welded) pinholes. The directed walk
-    // above only closes loops whose boundary uses ONE vertex copy per
-    // position and keeps a consistent winding. Decoded dual-grid meshes are
-    // non-manifold: `repair_non_manifold_edges` splits sheets into separate
-    // index spaces at identical positions and the winding can break at
-    // non-manifold edges, so many tiny geometric holes never form a directed
-    // loop even though their boundary is closed in space. Fill those by
-    // welding positions for the cycle search; the emitted triangles reference
-    // one representative index per welded position.
+    // Second pass: geometric (position-welded) pinholes. The component pass
+    // above only closes loops in index-space manifold topology; decoded
+    // dual-grid meshes are non-manifold and split sheets can leave geometric
+    // pinholes whose boundary does not form an index-space loop. Fill those
+    // by welding positions for the cycle search; the emitted triangles
+    // reference one representative index per welded position.
     fill_welded_boundary_cycles(&mut new_vertices, &mut new_faces, max_hole_perimeter);
 
     (new_vertices, new_faces)
@@ -311,15 +427,15 @@ fn fill_welded_boundary_cycles(
     // pollute the geometric boundary.
     let mut weld_positions: Vec<[f32; 3]> = Vec::new();
     let mut weld_representative: Vec<u32> = Vec::new();
-    let mut position_to_weld: HashMap<[u32; 3], u32> = HashMap::new();
+    let mut position_to_weld: FxHashMap<[u32; 3], u32> = FxHashMap::default();
     // Undirected welded edge -> (count, one owning face direction, normal).
-    let mut edge_count: HashMap<[u32; 2], (u32, (u32, u32), [f32; 3])> = HashMap::new();
+    let mut edge_count: FxHashMap<[u32; 2], (u32, (u32, u32), [f32; 3])> = FxHashMap::default();
     let mut weld_of: Vec<u32> = vec![u32::MAX; vertex_count];
     fn welded_of(
         index: u32,
         vertices: &[f32],
         weld_of: &mut [u32],
-        position_to_weld: &mut HashMap<[u32; 3], u32>,
+        position_to_weld: &mut FxHashMap<[u32; 3], u32>,
         weld_positions: &mut Vec<[f32; 3]>,
         weld_representative: &mut Vec<u32>,
     ) -> u32 {
@@ -399,8 +515,8 @@ fn fill_welded_boundary_cycles(
     // welded endpoints (deterministic, and a stable seed order for the walk).
     boundary_edges.sort_unstable_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
 
-    let mut adjacency: HashMap<u32, Vec<u32>> = HashMap::new();
-    let mut edge_direction: HashMap<[u32; 2], (u32, u32, [f32; 3])> = HashMap::new();
+    let mut adjacency: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
+    let mut edge_direction: FxHashMap<[u32; 2], (u32, u32, [f32; 3])> = FxHashMap::default();
     for &(a, b, direction, face_normal) in &boundary_edges {
         adjacency.entry(a).or_default().push(b);
         adjacency.entry(b).or_default().push(a);
@@ -477,11 +593,7 @@ fn fill_welded_boundary_cycles(
         // shared boundary edge opposite to the existing face.
         let key = {
             let (a, b) = (loop_welded[0], loop_welded[1]);
-            if a <= b {
-                [a, b]
-            } else {
-                [b, a]
-            }
+            if a <= b { [a, b] } else { [b, a] }
         };
         if let Some(&(u, v, _)) = edge_direction.get(&key) {
             let walk_is_forward = loop_welded[0] == u && loop_welded[1] == v;
@@ -582,8 +694,8 @@ fn fill_welded_boundary_cycles(
 ///
 /// Faces are connected when they share a vertex (vertex adjacency, not edge
 /// adjacency). Areas are computed per valid triangle; out-of-range and
-/// degenerate faces are dropped. A component survives only if its total area
-/// is strictly greater than `min_area`.
+/// degenerate faces are dropped. A component survives when its total area
+/// is `>= min_area` (CuMesh `GreaterThanOrEqualToOp`).
 pub fn remove_small_connected_components(
     vertices: &[f32],
     faces: &[u32],
@@ -591,9 +703,9 @@ pub fn remove_small_connected_components(
 ) -> Vec<u32> {
     let vertex_count = vertices.len() / 3;
 
-    // CuMesh defines connected components through MANIFOLD face adjacency:
-    // two faces are neighbours when they share an edge used by exactly two
-    // faces (non-manifold sheets do not join components). Faces are unioned,
+    // Face connectivity in CuMesh is MANIFOLD face adjacency: two faces are
+    // neighbours when they share an edge used by exactly two faces
+    // (non-manifold sheets do not join components). Faces are unioned,
     // components are summed by face area, and components with
     // `area >= min_area` are kept.
     let mut kept: Vec<[u32; 3]> = Vec::with_capacity(faces.len() / 3);
@@ -610,7 +722,7 @@ pub fn remove_small_connected_components(
         return Vec::new();
     }
 
-    let mut edge_faces: HashMap<[u32; 2], Vec<usize>> = HashMap::new();
+    let mut edge_faces: FxHashMap<[u32; 2], Vec<usize>> = FxHashMap::default();
     for (fi, face) in kept.iter().enumerate() {
         for local in 0..3 {
             let u = face[local];
@@ -643,7 +755,7 @@ pub fn remove_small_connected_components(
         }
     }
 
-    let mut component_area: HashMap<usize, f32> = HashMap::new();
+    let mut component_area: FxHashMap<usize, f32> = FxHashMap::default();
     for (fi, face) in kept.iter().enumerate() {
         let root = find(&mut parent, fi);
         let area = triangle_area(
@@ -699,7 +811,7 @@ pub fn repair_non_manifold_edges(vertices: &[f32], faces: &[u32]) -> MeshEditRes
     }
 
     // edge (lo, hi) -> [(face index, local corner of lo, local corner of hi)]
-    let mut edge_faces: HashMap<[u32; 2], Vec<(usize, usize, usize)>> = HashMap::new();
+    let mut edge_faces: FxHashMap<[u32; 2], Vec<(usize, usize, usize)>> = FxHashMap::default();
     for (fi, face) in kept.iter().enumerate() {
         for local in 0..3 {
             let u = face[local];
@@ -751,7 +863,8 @@ pub fn repair_non_manifold_edges(vertices: &[f32], faces: &[u32]) -> MeshEditRes
     }
 
     // Compress roots in ascending order (root == lowest corner index).
-    let mut root_to_new: HashMap<usize, u32> = HashMap::with_capacity(corner_count);
+    let mut root_to_new: FxHashMap<usize, u32> =
+        FxHashMap::with_capacity_and_hasher(corner_count, Default::default());
     let mut new_vertices: Vec<f32> = Vec::new();
     let mut vertex_remap: Vec<u32> = Vec::new();
     let mut new_faces: Vec<u32> = Vec::with_capacity(corner_count);
@@ -804,7 +917,7 @@ pub fn unify_face_orientations(vertices: &[f32], faces: &[u32]) -> Vec<u32> {
     // Manifold adjacency: edge -> the two faces using it, with the direction
     // each face traverses the (lo, hi) edge. Edge keys are visited in sorted
     // order so adjacency lists (and therefore BFS order) are deterministic.
-    let mut edge_faces: HashMap<[u32; 2], Vec<(usize, bool)>> = HashMap::new();
+    let mut edge_faces: FxHashMap<[u32; 2], Vec<(usize, bool)>> = FxHashMap::default();
     for (fi, face) in valid.iter().enumerate() {
         for (u, v) in [(face[0], face[1]), (face[1], face[2]), (face[2], face[0])] {
             let (lo, hi, winds_lo_to_hi) = if u <= v { (u, v, true) } else { (v, u, false) };
@@ -937,7 +1050,7 @@ pub fn merge_close_vertices(vertices: &[f32], faces: &[u32], epsilon: f32) -> Me
     let cell_size = epsilon;
 
     // Spatial hash: cell key -> kept representative indices (insertion order).
-    let mut cells: HashMap<[i64; 3], Vec<u32>> = HashMap::new();
+    let mut cells: FxHashMap<[i64; 3], Vec<u32>> = FxHashMap::default();
     // Kept representative positions, in first-kept (input-index) order.
     let mut kept: Vec<[f32; 3]> = Vec::with_capacity(vertex_count);
     // Input index of the vertex that created each representative.
@@ -1020,16 +1133,15 @@ fn dist_sq(a: [f32; 3], b: [f32; 3]) -> f32 {
     dx * dx + dy * dy + dz * dz
 }
 
-/// Quadric-error mesh decimation.
+/// Quadric-error mesh decimation (deterministic CPU CuMesh QEM port).
 ///
-/// Reduces the mesh toward `target_faces` triangles using meshopt's
-/// quadric-error simplifier. The O-Voxel dual-grid mesh fed to this stage is
-/// heavily non-manifold, so a single meshopt pass can stall above the target;
-/// the simplifier is therefore re-run (up to [`MAX_SIMPLIFY_PASSES`] times)
-/// until it reaches the target or stops making meaningful progress. The
-/// upstream CuMesh QEM collapser is GPU-oriented and needs hundreds of
-/// full passes on this topology on CPU, so meshopt is used for the bulk
-/// reduction instead.
+/// Reduces the mesh toward `target_faces` triangles using the official
+/// CuMesh edge-collapse semantic implemented in [`super::qem`]: per-vertex
+/// face-plane QEM, midpoint / boundary-endpoint placement, flip rejection,
+/// skinny-triangle penalty, the bitwise per-face minimum-cost barrier, and
+/// the official `1e-8` threshold loop (multiplied by 10 when a pass removes
+/// under 1% of faces). It works on closed manifolds and on the heavily
+/// non-manifold dual-grid sheet soup alike, without panics.
 ///
 /// The result references a compacted vertex buffer; `vertex_remap` maps new
 /// vertex indices back to the input vertex buffer (see [`MeshEditResult`]).
@@ -1041,52 +1153,7 @@ fn dist_sq(a: [f32; 3], b: [f32; 3]) -> f32 {
 ///   (compacted).
 /// - The simplifier never grows the mesh and is deterministic.
 pub fn simplify_mesh(vertices: &[f32], faces: &[u32], target_faces: usize) -> MeshEditResult {
-    const MAX_SIMPLIFY_PASSES: usize = 8;
-    const MIN_RELATIVE_PROGRESS: f32 = 0.005;
-
-    let vertex_count = vertices.len() / 3;
-    let mut indices: Vec<u32> = Vec::with_capacity(faces.len());
-    for face in faces.chunks_exact(3) {
-        if face.iter().all(|&index| (index as usize) < vertex_count)
-            && face[0] != face[1]
-            && face[1] != face[2]
-            && face[0] != face[2]
-        {
-            indices.extend_from_slice(face);
-        }
-    }
-    if target_faces == 0 || indices.is_empty() {
-        return MeshEditResult::default();
-    }
-    if indices.len() / 3 <= target_faces {
-        return compact_mesh(vertices, &indices);
-    }
-    let positions: Vec<[f32; 3]> = vertices
-        .chunks_exact(3)
-        .map(|vertex| [vertex[0], vertex[1], vertex[2]])
-        .collect();
-    for _ in 0..MAX_SIMPLIFY_PASSES {
-        let before = indices.len() / 3;
-        let target_indices = target_faces.saturating_mul(3).min(indices.len());
-        let simplified = meshopt::simplify::simplify_decoder(
-            &indices,
-            &positions,
-            target_indices,
-            1.0,
-            meshopt::simplify::SimplifyOptions::Permissive,
-            None,
-        );
-        let len = simplified.len() - simplified.len() % 3;
-        indices = simplified[..len].to_vec();
-        let after = indices.len() / 3;
-        if after <= target_faces || after >= before {
-            break;
-        }
-        if (before - after) as f32 / (before as f32) < MIN_RELATIVE_PROGRESS {
-            break;
-        }
-    }
-    compact_mesh(vertices, &indices)
+    super::qem::simplify_cumesh(vertices, faces, target_faces)
 }
 
 /// Full upstream-style post-processing pipeline.
@@ -1095,24 +1162,19 @@ pub fn simplify_mesh(vertices: &[f32], faces: &[u32], target_faces: usize) -> Me
 /// is the reference aggressive pass at `decimation_target * 3` triangles; the
 /// second targets `decimation_target`:
 ///
-/// 0. for AGGRESSIVE targets (`decimation_target * 4 < input faces`): a
-///    pre-simplify `remove_duplicate_faces` + `repair_non_manifold_edges` +
-///    `remove_small_connected_components` + `fill_holes` clean-up (deliberate
-///    deviation: meshopt collapses the raw sheet soup into hub vertices
-///    otherwise; see the inline comment),
-/// 1. `fill_holes(fill_hole_perimeter)`
-/// 2. `simplify(decimation_target * 3)` — skipped when `decimation_target == 0`
-/// 3. `remove_duplicate_faces`
-/// 4. `repair_non_manifold_edges`
-/// 5. `remove_small_connected_components(min_component_area)`
-/// 6. `fill_holes`
-/// 7. `simplify(decimation_target)` — skipped when `decimation_target == 0`
-/// 8. `remove_duplicate_faces`
-/// 9. `repair_non_manifold_edges`
-/// 10. `remove_small_connected_components(min_component_area)`
-/// 11. `fill_holes`
-/// 12. `unify_face_orientations`
-/// 13. `compact_mesh`
+/// 0. `fill_holes(fill_hole_perimeter)`
+/// 1. `simplify(decimation_target * 3)` — skipped when `decimation_target == 0`
+/// 2. `remove_duplicate_faces`
+/// 3. `repair_non_manifold_edges`
+/// 4. `remove_small_connected_components(min_component_area)`
+/// 5. `fill_holes`
+/// 6. `simplify(decimation_target)` — skipped when `decimation_target == 0`
+/// 7. `remove_duplicate_faces`
+/// 8. `repair_non_manifold_edges`
+/// 9. `remove_small_connected_components(min_component_area)`
+/// 10. `fill_holes`
+/// 11. `unify_face_orientations`
+/// 12. `compact_mesh`
 ///
 /// Free of any TRELLIS.2/TripoSG-specific types; usable by any family.
 pub fn postprocess_mesh(
@@ -1122,26 +1184,7 @@ pub fn postprocess_mesh(
     decimation_target: usize,
     min_component_area: f32,
 ) -> MeshEditResult {
-    let (mut vertices, mut faces) = fill_holes_with_centroids(vertices, faces, fill_hole_perimeter);
-    // Aggressive decimation (the target is well below the input size) on the
-    // raw dual-grid mesh: repair the non-manifold topology FIRST. meshopt's
-    // quadric collapser only removes vertices (it never repositions them); on
-    // a pinched, sheet-soup input it merges sheets into a few high-valence
-    // hub vertices and leaves long fan triangles (the 50k textured export
-    // rendered as shredded blobs). Splitting the sheets into manifold pieces
-    // before the pass keeps the collapse local and the output stays clean.
-    // Mild reductions (the upstream default `decimation_target = 1e6` on a
-    // ~1-4M-face decode) keep the reference order unchanged.
-    if decimation_target > 0 && decimation_target.saturating_mul(4) < faces.len() / 3 {
-        faces = remove_duplicate_faces(vertices.len() / 3, &faces);
-        let repaired = repair_non_manifold_edges(&vertices, &faces);
-        vertices = repaired.vertices;
-        faces = repaired.faces;
-        faces = remove_small_connected_components(&vertices, &faces, min_component_area);
-        let filled = fill_holes_with_centroids(&vertices, &faces, fill_hole_perimeter);
-        vertices = filled.0;
-        faces = filled.1;
-    }
+    let (vertices, faces) = fill_holes_with_centroids(vertices, faces, fill_hole_perimeter);
     let result = if decimation_target > 0 {
         // Upstream step 1: aggressive simplification to 3x the final target.
         simplify_mesh(&vertices, &faces, decimation_target.saturating_mul(3))
@@ -1170,10 +1213,6 @@ pub fn postprocess_mesh(
 
     let (vertices, faces) = fill_holes_with_centroids(&vertices, &faces, fill_hole_perimeter);
     let faces = unify_face_orientations(&vertices, &faces);
-    // Final geometric fill AFTER orientation unify: the welded cycle walk can
-    // only trust the adjacent face normals once the winding is consistent, so
-    // the pre-unify fills leave tiny pinholes behind on non-manifold meshes.
-    let (vertices, faces) = fill_holes_with_centroids(&vertices, &faces, fill_hole_perimeter);
     compact_mesh(&vertices, &faces)
 }
 
@@ -1206,6 +1245,10 @@ fn signed_volume_contribution(a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> f32 {
 
 fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
 fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {

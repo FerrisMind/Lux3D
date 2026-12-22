@@ -5,6 +5,7 @@ mod mesh_ops;
 pub mod normal_cones;
 mod pbr_bake;
 mod pi3;
+mod qem;
 mod remesh_dc;
 mod trellis2;
 mod triposg;

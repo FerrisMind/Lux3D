@@ -335,7 +335,7 @@ impl Trellis2GeometryStage {
 /// small-component / orientation-unification chain, so this helper does not
 /// run it. [`remesh_narrow_band_dc`] already emits triangles with the
 /// official adaptive diagonal selection (`remeshing.py:212-233`), so its
-/// output goes straight to the meshopt simplifier / compactor without an
+/// output goes straight to the QEM simplifier / compactor without an
 /// extra split pass.
 fn postprocess_mesh_remesh(
     vertices: &[f32],
