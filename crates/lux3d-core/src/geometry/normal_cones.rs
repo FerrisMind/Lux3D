@@ -1,5 +1,5 @@
 //! CPU port of the cumesh normal-cone chart pre-clustering that TRELLIS.2's
-//! UV bake runs before xatlas (trellis.cpp `src/uv_bake.cpp:850-1000`, the
+//! UV bake runs before xatlas (trellis.cpp `src/uv_bake.cpp:965-1105`, the
 //! "coarse pre-clustering of the big faces" block; upstream
 //! `cumesh.compute_charts`, atlas.cu:1071-1210, spec 27 section 6.2).
 //!
@@ -36,8 +36,13 @@
 //!   clusters and reported in [`NormalConePartition::degenerate_faces`]. The
 //!   reference has no degeneracy handling and would feed zero-length normals
 //!   into its cone math; cumesh's caller is assumed to have cleaned the mesh.
-//! * `max_rounds` defaults to [`NORMAL_CONE_MAX_ROUNDS`] (128); the C++
-//!   block caps its merge loop at 256 rounds.
+//!   Positive-area faces below xatlas' `FLT_EPSILON` chart threshold are NOT
+//!   degenerate here: this module reproduces the clustering partition, and
+//!   `geometry::uv_atlas` separately keeps any cluster with no
+//!   `AddMesh`-acceptable face out of the xatlas FFI boundary.
+//! * `max_rounds` defaults to [`NORMAL_CONE_MAX_ROUNDS`] (256), the actual
+//!   cap of the reference merge loop (`uv_bake.cpp:1017`: `for (int round =
+//!   0; round < 256; ++round)`).
 //! * A non-finite cost (only reachable when f32 coordinate magnitudes
 //!   overflow the area/perimeter arithmetic) is saturated to `f32::INFINITY`
 //!   so it can never be selected for a collapse.
@@ -48,9 +53,14 @@ use std::collections::btree_map::Entry;
 use crate::Lux3dError;
 
 /// Default cap on the merged cone half-angle, and the default collapse
-/// threshold: `pi/2` (the upstream
-/// `threshold_cone_half_angle_rad`, cumesh's most permissive cone).
-pub const NORMAL_CONE_HALF_ANGLE_RAD: f32 = std::f32::consts::FRAC_PI_2;
+/// threshold: the upstream `threshold_cone_half_angle_rad = pi/2` (cumesh's
+/// most permissive cone). The reference comparison literal is `1.5707963f`
+/// (`uv_bake.cpp:1015`), which is one f32 ULP below `FRAC_PI_2`; using the
+/// literal keeps the boundary bit-exact with the reference.
+// Deliberately the reference literal, not `FRAC_PI_2`: they differ by one
+// f32 ULP and the merge threshold must match the C++ comparison exactly.
+#[allow(clippy::approx_constant)]
+pub const NORMAL_CONE_HALF_ANGLE_RAD: f32 = 1.5707963;
 
 /// Default weight of the merged-pair area term.
 pub const NORMAL_CONE_AREA_WEIGHT: f32 = 0.1;
@@ -58,8 +68,9 @@ pub const NORMAL_CONE_AREA_WEIGHT: f32 = 0.1;
 /// Default weight of the merged-pair perimeter-vs-area term.
 pub const NORMAL_CONE_PERIMETER_AREA_WEIGHT: f32 = 1e-4;
 
-/// Default maximum number of merge rounds.
-pub const NORMAL_CONE_MAX_ROUNDS: u32 = 128;
+/// Default maximum number of merge rounds: the reference cap
+/// (`uv_bake.cpp:1017`, `round < 256`).
+pub const NORMAL_CONE_MAX_ROUNDS: u32 = 256;
 
 /// Tuning for [`normal_cone_clusters`].
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -411,7 +422,9 @@ pub fn normal_cone_clusters(
         let mut cmap: Vec<u32> = (0..chart_count).collect();
         let mut merged_any = false;
         for (index, &(c0, c1, cost)) in pairs.iter().enumerate() {
-            if !(cost <= options.cone_half_angle_rad) {
+            // `sanitized_cost` maps NaN to +inf, so this is the reference
+            // `cost <= threshold` test with NaN-safe ordering made explicit.
+            if cost > options.cone_half_angle_rad || cost.is_nan() {
                 continue;
             }
             if cmin[c0] != index || cmin[c1] != index {
@@ -797,5 +810,13 @@ mod tests {
         assert_eq!(partition.rounds, 0);
         assert_eq!(partition.clusters, vec![vec![0], vec![1]]);
         assert_partition_consistent(&partition, 2);
+    }
+
+    /// The default merge-round cap must stay identical to the reference loop
+    /// bound (`uv_bake.cpp:1017`).
+    #[test]
+    fn default_merge_round_cap_matches_reference() {
+        assert_eq!(256, NORMAL_CONE_MAX_ROUNDS);
+        assert_eq!(256, NormalConeOptions::default().max_rounds);
     }
 }
