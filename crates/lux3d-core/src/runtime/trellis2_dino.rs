@@ -40,7 +40,7 @@ use std::path::Path;
 use candle_core::{D, DType, Device, Result as CandleResult, Tensor};
 use candle_nn::{Conv2d, Conv2dConfig, LayerNorm, Module, conv2d, layer_norm};
 
-use super::attention_math::exact_sdpa_heads;
+use super::attention_math::{exact_sdpa_heads, exact_sdpa_heads_head_chunked};
 use crate::weights::VarBuilder;
 
 /// DINOv3 ViT-L/16 architecture parameters (TRELLIS.2 conditioning model).
@@ -367,6 +367,36 @@ struct DinoAttention {
     num_prefix_tokens: usize,
 }
 
+/// Default number of attention heads processed per SDPA chunk for DINO
+/// attention (`LUX3D_TRELLIS2_DINO_ATTN_CHUNK`). Two heads per chunk bounds
+/// the F32 scores/softmax buffers at 1024 conditioning (sequence 4101) while
+/// keeping each head's GEMM dimensions and the batched-GEMM kernel choice
+/// unchanged. One head per chunk switches CUDA to a different single-batch
+/// GEMM path (max_abs ~3.6e-7 on a synthetic layer, amplified by 12 diffusion
+/// steps), so the default stays at two.
+const DEFAULT_DINO_ATTN_CHUNK: usize = 2;
+/// Head chunking only applies above this actual q sequence length (512
+/// conditioning is seq 1029 and stays on the legacy single-shot path; 1024
+/// conditioning is seq 4101).
+const DINO_ATTN_CHUNK_MIN_SEQ: usize = 2048;
+
+/// Heads-per-chunk for DINO attention (`LUX3D_TRELLIS2_DINO_ATTN_CHUNK`):
+/// unset/unparseable -> 2 heads per chunk, `0` -> legacy single-shot
+/// [`exact_sdpa_heads`], positive -> that many heads per chunk (capped to
+/// `num_heads`, where a full-head chunk runs the single-shot path verbatim).
+///
+/// The env name is historical: an earlier revision chunked the query axis,
+/// which split the `q @ k^T` GEMM M dimension, changed accumulation order and
+/// broke 1024 quality parity. Head-axis chunking preserves per-head GEMM
+/// shapes and softmax rows, so it matches the legacy output while bounding
+/// score/softmax memory.
+fn dino_attn_chunk() -> usize {
+    std::env::var("LUX3D_TRELLIS2_DINO_ATTN_CHUNK")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(DEFAULT_DINO_ATTN_CHUNK)
+}
+
 impl DinoAttention {
     fn load(vb: VarBuilder, config: &Trellis2DinoConfig) -> CandleResult<Self> {
         let hidden = config.hidden_size;
@@ -389,7 +419,25 @@ impl DinoAttention {
         let (query, key) = apply_rotary_to_patches(&query, &key, cos, sin, self.num_prefix_tokens)?;
         // scaling = head_dim ** -0.5 (1/8 for head_dim 64).
         let scale = (1.0 / (self.head_dim as f64).sqrt()) as f32;
-        let out = exact_sdpa_heads(&query, &key, &value, scale)?;
+        // Head-axis exact SDPA (default 2 heads per chunk) caps the F32
+        // scores/softmax buffers at 1024 conditioning (seq 4101). Slicing the
+        // head dimension keeps each head's `[Q, D] x [D, K]` GEMM dimensions
+        // and softmax rows identical to the legacy single-shot path; a 2-head
+        // chunk stays on the same batched-GEMM kernel and is bit-identical to
+        // the legacy output on CUDA and Vulkan (1-head chunk differs on CUDA
+        // by ~3.6e-7 from the single-batch GEMM path). Query-axis chunking was
+        // rejected: it splits the GEMM M dimension, changing accumulation
+        // order and drifting the conditioning latents. `0` selects legacy
+        // `exact_sdpa_heads` for A/B parity checks.
+        // 512 conditioning (seq 1029) scores are only ~68 MiB and need no
+        // chunking; skipping also keeps the exact legacy path there.
+        let q_seq = query.dim(2)?;
+        let chunk = dino_attn_chunk();
+        let out = if q_seq <= DINO_ATTN_CHUNK_MIN_SEQ || chunk == 0 {
+            exact_sdpa_heads(&query, &key, &value, scale)?
+        } else {
+            exact_sdpa_heads_head_chunked(&query, &key, &value, scale, chunk)?
+        };
         let out = out.transpose(1, 2)?.reshape((batch, seq, dim))?;
         self.output.forward(&out)
     }

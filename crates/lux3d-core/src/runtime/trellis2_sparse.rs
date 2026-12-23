@@ -21,16 +21,37 @@
 //! ```
 //! with missing neighbors contributing zero. The canonical weights store the
 //! kernel in the flex_gemm layout `[out, kd, kh, kw, in]` (NOT the PyTorch
-//! `[out, in, kd, kh, kw]`); `SparseConv3d::load` transposes it into
-//! `[27, Cout, Cin]` (`k = kd*9 + kh*3 + kw`, kw fastest, matching the
-//! in-memory flattening of `(kd, kh, kw)`) and the forward is 27
-//! hashmap-gather + dense GEMM pairs accumulated in F32.
+//! `[out, in, kd, kh, kw]`); `SparseConv3d::load` splits it into per-offset
+//! `[Cout, Cin]` kernels (`k = kd*9 + kh*3 + kw`, kw fastest, matching the
+//! in-memory flattening of `(kd, kh, kw)`) consumed as logical `[Cin, Cout]`
+//! transpose views, and the forward is 27 hashmap-gather + dense GEMM pairs
+//! accumulated in F32.
 
 use candle_core::{DType, Device, Result as CandleResult, Tensor};
 use rustc_hash::FxHashMap;
 
 use super::attention_math::exact_query_chunked_sdpa;
 use crate::weights::VarBuilder;
+
+/// Default row-chunk element budget for sparse-conv accumulation and the C2S
+/// residual helper (16M F32 elements = 64 MiB per temporary).
+const CHUNK_ELEMS: usize = 1 << 24;
+
+/// Test-only override for the sparse-conv row-chunk budget. Invalid or zero
+/// values fall back to the default so production defaults stay unchanged.
+fn sparse_chunk_elems() -> usize {
+    std::env::var("LUX3D_TRELLIS2_SPARSE_CHUNK_ELEMS")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|&value| value > 0)
+        .unwrap_or(CHUNK_ELEMS)
+}
+
+/// `slice_set` (copy2d) output writes are used only on CUDA/Vulkan; CPU/WGPU
+/// keep the existing chunk-vector + `Tensor::cat` materialization.
+fn slice_set_output_supported(device: &Device) -> bool {
+    matches!(device, Device::Cuda(_) | Device::Vulkan(_))
+}
 
 /// A single-batch sparse feature tensor: row `i` of `feats` belongs to
 /// `coords[i]`.
@@ -106,11 +127,13 @@ pub fn kernel_offset_delta(k: usize) -> [i32; 3] {
 }
 
 /// Submanifold 3x3x3 sparse convolution (`SparseConv3d`): output coords equal
-/// input coords; the kernel is stored per offset as contiguous `[Cin, Cout]`
-/// (the flex_gemm `[Cout, kd, kh, kw, Cin]` layout transposed by the loader).
+/// input coords; the kernel is stored per offset as contiguous `[Cout, Cin]`
+/// (the flex_gemm `[Cout, kd, kh, kw, Cin]` layout split per offset) and
+/// consumed through a logical `[Cin, Cout]` transposed view so the backend's
+/// RHS transpose is already contiguous.
 #[derive(Debug, Clone)]
 pub struct SparseConv3d {
-    /// Per offset `[Cin, Cout]`, index `k = kd*9 + kh*3 + kw` (kw fastest),
+    /// Per offset `[Cout, Cin]`, index `k = kd*9 + kh*3 + kw` (kw fastest),
     /// each a standalone contiguous buffer with start offset 0.
     kernels: Vec<Tensor>,
     bias: Option<Tensor>,
@@ -238,8 +261,9 @@ impl SparseConv3d {
     }
 
     /// Load from a VarBuilder rooted at the conv tensors. The checkpoint
-    /// stores `weight` as `[Cout, kd, kh, kw, Cin]` (flex_gemm layout); it is
-    /// transposed into `[27, Cout, Cin]` in F32.
+    /// stores `weight` as `[Cout, kd, kh, kw, Cin]` (flex_gemm layout); each
+    /// offset stays in `[Cout, Cin]` order and is passed as a logical
+    /// `[Cin, Cout]` transpose view.
     pub fn load(
         vb: VarBuilder,
         in_channels: usize,
@@ -250,22 +274,23 @@ impl SparseConv3d {
         // reader caps tensor rank at 4); the helper reshapes it back.
         let profile = std::env::var_os("LUX3D_STAGE_TIME").is_some();
         let device = vb.device().clone();
-        // The checkpoint stores the decoder convolutions in FP16 and the
-        // reference runs them in FP16. Keeping the kernels F16 halves their
-        // VRAM (~0.9 GiB for the shape VAE) and lets the gathers/GEMMs halve
-        // their bandwidth; CPU keeps F32 (candle's CPU f16 matmul is a
-        // fallback path).
-        let kernel_dtype = if matches!(&device, Device::Cpu) {
+        // Match the caller's VarBuilder dtype: an F16 VAE torso keeps the
+        // kernels F16 (half VRAM/bandwidth, matching the reference
+        // `use_fp16` path), while an F32 torso keeps the kernels F32 so the
+        // 27 gathered GEMMs accumulate without an F16 product rounding per
+        // offset. CPU always uses F32 (candle's CPU f16 matmul is a fallback
+        // path).
+        let kernel_dtype = if matches!(&device, Device::Cpu) || vb.dtype() == DType::F32 {
             DType::F32
         } else {
             DType::F16
         };
-        // Build the 27 `[Cin, Cout]` offset kernels on the host. Doing the
-        // transpose on the GPU was the dominant Vulkan load cost (10.2 s for
+        // Build the 27 `[Cout, Cin]` offset kernels on the host. Doing the
+        // split/pack on the GPU was the dominant Vulkan load cost (10.2 s for
         // the 432 MB stage-0 conv: candle's generic strided-copy shader runs
-        // at ~43 MB/s). A parallel CPU transpose plus one upload per kernel is
-        // ~10x faster and the uploaded buffers are already contiguous, which
-        // is also what the GEMM wants.
+        // at ~43 MB/s). A parallel CPU pack plus one upload per kernel is
+        // ~10x faster and the uploaded buffers are already contiguous in the
+        // physical `[Cout, Cin]` orientation the GEMM's RHS transpose wants.
         let mark = std::time::Instant::now();
         let cpu_vb = vb.clone().set_device(Device::Cpu);
         let weight = super::nn_blocks::get_weight_shaped(
@@ -288,11 +313,7 @@ impl SparseConv3d {
             for k in 0..27 {
                 let weight27 = &weight27;
                 handles.push(scope.spawn(move || -> CandleResult<Tensor> {
-                    weight27
-                        .narrow(1, k, 1)?
-                        .squeeze(1)?
-                        .transpose(0, 1)?
-                        .contiguous()
+                    weight27.narrow(1, k, 1)?.squeeze(1)?.contiguous()
                 }));
             }
             handles
@@ -398,13 +419,31 @@ impl SparseConv3d {
         // CUDA); these gathers stream at memory bandwidth. Chunking rows
         // keeps each chunk's F32 accumulator/product bounded (16M elements =
         // 64 MiB in F32) while preserving the reference accumulation order.
-        const CHUNK_ELEMS: usize = 1 << 24;
-        let chunk_rows = if rows.saturating_mul(self.out_channels) <= CHUNK_ELEMS {
+        let chunk_elems = sparse_chunk_elems();
+        let chunk_rows = if rows.saturating_mul(self.out_channels) <= chunk_elems {
             rows
         } else {
-            (CHUNK_ELEMS / self.out_channels.max(1)).max(1)
+            (chunk_elems / self.out_channels.max(1)).max(1)
         };
-        let mut chunks: Vec<Tensor> = Vec::with_capacity(rows.div_ceil(chunk_rows));
+        // On CUDA/Vulkan with multiple chunks allocate the contiguous output
+        // once and copy each row chunk in place with `slice_set`, avoiding the
+        // duplicate output peak of collecting chunks and `Tensor::cat`. A
+        // single chunk returns the computed output directly (no zero-fill or
+        // copy), matching the old single-chunk behavior. CPU/WGPU keep the
+        // existing chunk-vector + cat path.
+        let write_slice_set = chunk_rows < rows && slice_set_output_supported(device);
+        let out_dst = if write_slice_set {
+            // SAFETY: the loop below writes every row chunk into `out_dst`
+            // before returning it; on error the tensor is dropped unread.
+            Some(unsafe { Tensor::empty((rows, self.out_channels), out_dtype, device)? })
+        } else {
+            None
+        };
+        let mut chunks: Vec<Tensor> = if write_slice_set {
+            Vec::new()
+        } else {
+            Vec::with_capacity(rows.div_ceil(chunk_rows))
+        };
         let mut start = 0usize;
         while start < rows {
             let len = (rows - start).min(chunk_rows);
@@ -432,12 +471,15 @@ impl SparseConv3d {
                             .index_select(&chunk_src, 0)?
                     }
                 };
-                let product = input.matmul(&self.kernels[k])?;
+                let kernel_t = self.kernels[k].t()?;
+                let product = input.matmul(&kernel_t)?;
                 drop(input);
                 let product = if product.dtype() == DType::F32 {
                     product
                 } else {
-                    product.to_dtype(DType::F32)?
+                    let cast = product.to_dtype(DType::F32)?;
+                    drop(product);
+                    cast
                 };
                 acc = Some(match acc {
                     None => product,
@@ -454,18 +496,52 @@ impl SparseConv3d {
             let out_chunk = if out_dtype == DType::F32 {
                 out_chunk
             } else {
-                out_chunk.to_dtype(out_dtype)?
+                let cast = out_chunk.to_dtype(out_dtype)?;
+                drop(out_chunk);
+                cast
             };
-            chunks.push(out_chunk);
+            if let Some(dst) = &out_dst {
+                // `slice_set` preconditions: contiguous destination and
+                // chunk, identical dtype, and equal shape except the sliced
+                // row dimension.
+                if !dst.is_contiguous() {
+                    candle_core::bail!("sparse conv slice_set destination must be contiguous");
+                }
+                let out_chunk = if out_chunk.is_contiguous() {
+                    out_chunk
+                } else {
+                    out_chunk.contiguous()?
+                };
+                if out_chunk.dtype() != dst.dtype()
+                    || out_chunk.dims() != &[len, self.out_channels][..]
+                    || start + len > rows
+                {
+                    candle_core::bail!(
+                        "sparse conv slice_set chunk mismatch: dst [{rows}, {}] dtype {:?}, chunk {:?} dtype {:?} at row offset {start}",
+                        self.out_channels,
+                        dst.dtype(),
+                        out_chunk.dims(),
+                        out_chunk.dtype()
+                    );
+                }
+                dst.slice_set(&out_chunk, 0, start)?;
+            } else {
+                chunks.push(out_chunk);
+            }
             start += len;
         }
         drop(padded);
         drop(feats_in);
-        let out = if chunks.len() == 1 {
-            chunks.pop().expect("one chunk")
-        } else {
-            let refs: Vec<&Tensor> = chunks.iter().collect();
-            Tensor::cat(&refs, 0)?
+        let out = match out_dst {
+            Some(dst) => dst,
+            None => {
+                if chunks.len() == 1 {
+                    chunks.pop().expect("one chunk")
+                } else {
+                    let refs: Vec<&Tensor> = chunks.iter().collect();
+                    Tensor::cat(&refs, 0)?
+                }
+            }
         };
         if profile {
             device.synchronize()?;
@@ -642,6 +718,126 @@ pub fn repeat_channels(feats: &Tensor, repeats: usize) -> CandleResult<Tensor> {
         .broadcast_as((rows, channels, repeats))?
         .contiguous()?
         .reshape((rows, channels * repeats))
+}
+
+/// Computes `h + repeat_interleave(feats, repeats, dim=1)` in row chunks,
+/// writing into a preallocated output (`slice_set` on CUDA/Vulkan, chunk
+/// vector + `Tensor::cat` elsewhere). Channel layout matches
+/// [`repeat_channels`]: every channel of `feats` is repeated `repeats` times
+/// consecutively, and the addition order/dtype matches `h.add(&skip)`.
+#[allow(dead_code)] // consumed by the shape-VAE C2S residual path
+pub(crate) fn add_repeated_channels(
+    h: &Tensor,
+    feats: &Tensor,
+    repeats: usize,
+) -> CandleResult<Tensor> {
+    let (h_rows, h_channels) = h.dims2()?;
+    let (feat_rows, feat_channels) = feats.dims2()?;
+    if repeats == 0 {
+        candle_core::bail!("add_repeated_channels expects repeats >= 1, got 0");
+    }
+    if h_rows != feat_rows {
+        candle_core::bail!(
+            "add_repeated_channels row mismatch: h has {h_rows} rows, feats has {feat_rows}"
+        );
+    }
+    if feat_channels.checked_mul(repeats) != Some(h_channels) {
+        candle_core::bail!(
+            "add_repeated_channels channel mismatch: h has {h_channels} channels, feats has {feat_channels} channels repeated {repeats} times"
+        );
+    }
+    if h_rows == 0 {
+        // `Tensor::add` returns the lhs clone for empty shapes after the
+        // shape check; preserve that behavior.
+        return Ok(h.clone());
+    }
+    let device = h.device();
+    let out_dtype = h.dtype();
+    let chunk_elems = sparse_chunk_elems();
+    let chunk_rows = if h_rows.saturating_mul(h_channels) <= chunk_elems {
+        h_rows
+    } else {
+        (chunk_elems / h_channels.max(1)).max(1)
+    };
+    // Only preallocate/slice_set when chunking actually occurs; single-chunk
+    // calls return the computed output directly without zero-fill or copy.
+    let write_slice_set = chunk_rows < h_rows && slice_set_output_supported(device);
+    let out_dst = if write_slice_set {
+        // SAFETY: the loop below writes every row chunk into `out_dst` before
+        // returning it; on error the tensor is dropped unread.
+        Some(unsafe { Tensor::empty((h_rows, h_channels), out_dtype, device)? })
+    } else {
+        None
+    };
+    let mut chunks: Vec<Tensor> = if write_slice_set {
+        Vec::new()
+    } else {
+        Vec::with_capacity(h_rows.div_ceil(chunk_rows))
+    };
+    let mut start = 0usize;
+    while start < h_rows {
+        let len = (h_rows - start).min(chunk_rows);
+        let h_chunk = if start == 0 && len == h_rows {
+            h.clone()
+        } else {
+            h.narrow(0, start, len)?
+        };
+        let feats_chunk = if start == 0 && len == h_rows {
+            feats.clone()
+        } else {
+            feats.narrow(0, start, len)?
+        };
+        let repeated = if repeats == 1 {
+            feats_chunk
+        } else {
+            feats_chunk
+                .unsqueeze(2)? // [len, C, 1]
+                .broadcast_as((len, feat_channels, repeats))?
+                .contiguous()?
+                .reshape((len, feat_channels * repeats))?
+        };
+        let out_chunk = h_chunk.add(&repeated)?;
+        drop(h_chunk);
+        drop(repeated);
+        if let Some(dst) = &out_dst {
+            // `slice_set` preconditions: contiguous destination and chunk,
+            // identical dtype, and equal shape except the sliced row dim.
+            if !dst.is_contiguous() {
+                candle_core::bail!("add_repeated_channels destination must be contiguous");
+            }
+            let out_chunk = if out_chunk.is_contiguous() {
+                out_chunk
+            } else {
+                out_chunk.contiguous()?
+            };
+            if out_chunk.dtype() != dst.dtype()
+                || out_chunk.dims() != &[len, h_channels][..]
+                || start + len > h_rows
+            {
+                candle_core::bail!(
+                    "add_repeated_channels slice_set chunk mismatch: dst [{h_rows}, {h_channels}] dtype {:?}, chunk {:?} dtype {:?} at row offset {start}",
+                    dst.dtype(),
+                    out_chunk.dims(),
+                    out_chunk.dtype()
+                );
+            }
+            dst.slice_set(&out_chunk, 0, start)?;
+        } else {
+            chunks.push(out_chunk);
+        }
+        start += len;
+    }
+    match out_dst {
+        Some(dst) => Ok(dst),
+        None => {
+            if chunks.len() == 1 {
+                Ok(chunks.pop().expect("one chunk"))
+            } else {
+                let refs: Vec<&Tensor> = chunks.iter().collect();
+                Tensor::cat(&refs, 0)
+            }
+        }
+    }
 }
 
 /// Output of `spatial_to_channel`.

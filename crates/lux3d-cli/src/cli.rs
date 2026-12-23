@@ -1601,6 +1601,11 @@ pub fn run_model(args: RunArgs) -> anyhow::Result<PathBuf> {
     // these switches once per process. Only validated families opt in — see
     // `reduced_precision_gemm_validated_for`.
     lux3d_core::enable_reduced_precision_gemm_opt_ins_for(args.family.model_family());
+    if args.family.model_family() == ModelFamily::Trellis2
+        && args.device == DeviceBackend::Vulkan
+    {
+        lux3d_core::enable_trellis2_vulkan_memory_budget();
+    }
     let model_assets = ModelAssetOptions {
         canonical_dir: args.model_path.clone(),
         cache_dir: args.cache_dir.clone(),

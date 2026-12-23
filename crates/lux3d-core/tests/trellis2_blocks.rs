@@ -323,3 +323,135 @@ fn tiny_dense_block_forward_shape() {
         .fold(0.0_f32, f32::max);
     assert!(max_diff > 1e-3, "adaLN modulation had no effect");
 }
+
+/// Explicit zero-context negative path: first call computes the exact
+/// cross-attention contribution, later calls reuse the cached `[1, 1, C]`
+/// row, and geometry changes (kv length / batch) invalidate or bypass it.
+#[test]
+fn dense_block_zero_context_path_matches_normal_forward() {
+    let channels = 12;
+    let heads = 2;
+    let cond_channels = 8;
+    let mlp_hidden = 24;
+    let mut entries = Vec::new();
+    entries.push(("norm2.weight", const_tensor(&[channels], 1.0)));
+    entries.push(("norm2.bias", const_tensor(&[channels], 0.0)));
+    entries.push(("modulation", pattern_tensor(&[6 * channels])));
+    entries.push((
+        "self_attn.to_qkv.weight",
+        pattern_tensor(&[3 * channels, channels]),
+    ));
+    entries.push(("self_attn.to_qkv.bias", const_tensor(&[3 * channels], 0.0)));
+    entries.push((
+        "self_attn.to_out.weight",
+        pattern_tensor(&[channels, channels]),
+    ));
+    entries.push(("self_attn.to_out.bias", const_tensor(&[channels], 0.0)));
+    entries.push((
+        "self_attn.q_rms_norm.gamma",
+        const_tensor(&[heads, channels / heads], 1.0),
+    ));
+    entries.push((
+        "self_attn.k_rms_norm.gamma",
+        const_tensor(&[heads, channels / heads], 1.0),
+    ));
+    entries.push((
+        "cross_attn.to_q.weight",
+        pattern_tensor(&[channels, channels]),
+    ));
+    entries.push(("cross_attn.to_q.bias", const_tensor(&[channels], 0.0)));
+    entries.push((
+        "cross_attn.to_kv.weight",
+        pattern_tensor(&[2 * channels, cond_channels]),
+    ));
+    // Nonzero K/V projection biases make the zero-context contribution
+    // nontrivial rather than identically zero.
+    entries.push((
+        "cross_attn.to_kv.bias",
+        pattern_tensor(&[2 * channels]),
+    ));
+    entries.push((
+        "cross_attn.to_out.weight",
+        pattern_tensor(&[channels, channels]),
+    ));
+    entries.push((
+        "cross_attn.to_out.bias",
+        pattern_tensor(&[channels]),
+    ));
+    entries.push((
+        "cross_attn.q_rms_norm.gamma",
+        const_tensor(&[heads, channels / heads], 1.0),
+    ));
+    entries.push((
+        "cross_attn.k_rms_norm.gamma",
+        const_tensor(&[heads, channels / heads], 1.0),
+    ));
+    entries.push(("mlp.mlp.0.weight", pattern_tensor(&[mlp_hidden, channels])));
+    entries.push(("mlp.mlp.0.bias", const_tensor(&[mlp_hidden], 0.0)));
+    entries.push(("mlp.mlp.2.weight", pattern_tensor(&[channels, mlp_hidden])));
+    entries.push(("mlp.mlp.2.bias", const_tensor(&[channels], 0.0)));
+    let vb = tensor_map(entries);
+    let block =
+        Trellis2DenseBlock::load(vb, channels, cond_channels, heads, mlp_hidden, true, true)
+            .expect("block");
+
+    let tokens = 5;
+    let xs = pattern_tensor(&[1, tokens, channels]);
+    let t_emb = pattern_tensor(&[1, 6 * channels]).abs().expect("abs");
+    let rope = Trellis2Rope3d::new(channels / heads);
+    let coords: Vec<i64> = (0..tokens as i64)
+        .flat_map(|i| vec![i, 2 * i, 3 * i])
+        .collect();
+    let (cos, sin) = rope.cos_sin(&coords, &Device::Cpu).expect("cos_sin");
+
+    let flat = |t: &Tensor| -> Vec<f32> {
+        t.flatten_all()
+            .and_then(|t| t.to_vec1::<f32>())
+            .expect("values")
+    };
+
+    let zero_context =
+        Tensor::zeros((1, 4, cond_channels), DType::F32, &Device::Cpu).expect("zero ctx");
+    let normal = block
+        .forward(&xs, &t_emb, &zero_context, &cos, &sin)
+        .expect("normal");
+    let first = block
+        .forward_zero_context(&xs, &t_emb, &zero_context, &cos, &sin)
+        .expect("zero ctx first");
+    assert_eq!(flat(&first), flat(&normal), "cache-miss path must match");
+    let cached = block
+        .forward_zero_context(&xs, &t_emb, &zero_context, &cos, &sin)
+        .expect("zero ctx cached");
+    assert_eq!(flat(&cached), flat(&normal), "cache-hit path must match");
+
+    // A changed kv length is a cache-key miss and must stay exact.
+    let zero_context_short =
+        Tensor::zeros((1, 3, cond_channels), DType::F32, &Device::Cpu).expect("short ctx");
+    let normal_short = block
+        .forward(&xs, &t_emb, &zero_context_short, &cos, &sin)
+        .expect("normal short");
+    let zero_short = block
+        .forward_zero_context(&xs, &t_emb, &zero_context_short, &cos, &sin)
+        .expect("zero short");
+    assert_eq!(
+        flat(&zero_short),
+        flat(&normal_short),
+        "changed kv length must recompute exactly"
+    );
+
+    // batch != 1 falls back to the ordinary exact forward path.
+    let xs_batch = pattern_tensor(&[2, tokens, channels]);
+    let zero_context_batch =
+        Tensor::zeros((2, 3, cond_channels), DType::F32, &Device::Cpu).expect("batch ctx");
+    let normal_batch = block
+        .forward(&xs_batch, &t_emb, &zero_context_batch, &cos, &sin)
+        .expect("normal batch");
+    let zero_batch = block
+        .forward_zero_context(&xs_batch, &t_emb, &zero_context_batch, &cos, &sin)
+        .expect("zero batch");
+    assert_eq!(
+        flat(&zero_batch),
+        flat(&normal_batch),
+        "batch > 1 must use the ordinary path"
+    );
+}

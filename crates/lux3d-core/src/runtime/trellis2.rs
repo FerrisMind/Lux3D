@@ -176,7 +176,9 @@ use ndarray::Array2;
 use super::trellis2_dino::Trellis2Dino;
 use super::trellis2_dit::{Trellis2SlatConfig, Trellis2SlatDit, Trellis2SsConfig, Trellis2SsDit};
 use super::trellis2_mesh::DualGridMesh;
-use super::trellis2_sampler::{sample_dense, sample_sparse, Trellis2SamplerParams};
+use super::trellis2_sampler::{
+    sample_dense, sample_dense_split, sample_sparse, sample_sparse_split, Trellis2SamplerParams,
+};
 use super::trellis2_ss_dec::{occupancy_coords, Trellis2SsDecoder, Trellis2SsDecoderConfig};
 use super::trellis2_tex::{
     pbr_attrs_from_raw, query_vertex_colors, Trellis2TexDecoder, Trellis2TexDit,
@@ -365,6 +367,50 @@ fn draw_slat_noise(rows: usize, seed: u64, salt: u64, device: &Device) -> Result
     let mut rng = Trellis2Rng::new(seed ^ salt);
     let values = rng.randn(rows * 32);
     Tensor::from_vec(values, (rows, 32), device).map_err(|source| {
+        Lux3dError::CanonicalWeightsValidation {
+            message: format!("Trellis2 SLAT noise allocation failed: {source}"),
+        }
+    })
+}
+
+/// SplitMix64 finalizer used to derive a per-coordinate noise stream seed.
+fn mix_slat_noise_seed(mut z: u64) -> u64 {
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+fn slat_noise_coord_seed(seed: u64, salt: u64, coord: [i32; 3]) -> u64 {
+    let mut h = mix_slat_noise_seed(seed ^ salt);
+    h = mix_slat_noise_seed(h ^ (coord[0] as i64 as u64));
+    h = mix_slat_noise_seed(h ^ (coord[1] as i64 as u64).rotate_left(21));
+    mix_slat_noise_seed(h ^ (coord[2] as i64 as u64).rotate_left(42))
+}
+
+/// Draw SLAT noise `[coords.len(), 32]` keyed by the voxel coordinate rather
+/// than by row position in the sorted coordinate list.
+///
+/// A sequential stream over sorted rows means a single extra or missing
+/// coarse voxel (which happens between backends when a near-threshold SS
+/// logit rounds differently) shifts every later row's noise, globally
+/// changing the sampled shape latent and potentially dropping an entire
+/// thin-sheet patch in the C2S decode. Keying each coordinate's 32 normals
+/// to `(seed, salt, coord)` keeps the same marginal standard-normal
+/// distribution while keeping the other coordinates' noise unchanged when
+/// the occupancy set differs by a few voxels. Ordering and batch layout no
+/// longer affect the draw.
+fn draw_slat_noise_coords(
+    coords: &[[i32; 3]],
+    seed: u64,
+    salt: u64,
+    device: &Device,
+) -> Result<Tensor> {
+    let mut values = Vec::with_capacity(coords.len() * 32);
+    for coord in coords {
+        let mut rng = Trellis2Rng::new(slat_noise_coord_seed(seed, salt, *coord));
+        values.extend(rng.randn(32));
+    }
+    Tensor::from_vec(values, (coords.len(), 32), device).map_err(|source| {
         Lux3dError::CanonicalWeightsValidation {
             message: format!("Trellis2 SLAT noise allocation failed: {source}"),
         }
@@ -1878,6 +1924,26 @@ impl Trellis2Pipeline {
         }
     }
 
+    /// Drain Vulkan deferred frees after dropping a per-stage model in the
+    /// default `low_vram = true` lifecycle. Candle's Vulkan backend parks
+    /// dropped buffers in deferred lists; `Device::synchronize()` runs
+    /// `cleanup_pending_submissions(true)`, releasing them before the next
+    /// stage allocates. CPU/CUDA/WGPU keep their existing asynchronous
+    /// behavior, and a `low_vram = false` resident window is skipped because
+    /// its pinned stages are released together at the end of the run.
+    fn drain_vulkan_stage_release(&self, stage: &str, device: &Device) -> Result<()> {
+        if device.is_vulkan() && lock_resident(&self.resident).active_runs == 0 {
+            device.synchronize().map_err(|source| {
+                Lux3dError::CanonicalWeightsValidation {
+                    message: format!(
+                        "Trellis2 Vulkan stage-release drain failed after `{stage}`: {source}"
+                    ),
+                }
+            })?;
+        }
+        Ok(())
+    }
+
     /// Load or reuse one stage model.
     ///
     /// With no active residency window (`low_vram = true`, the default) this
@@ -2103,6 +2169,8 @@ impl Trellis2Pipeline {
                 message: format!("Trellis2 DINOv3 forward failed: {source}"),
             }
         })?;
+        drop(dino);
+        self.drain_vulkan_stage_release("image_cond", device)?;
         let neg_cond =
             Tensor::zeros_like(&cond).map_err(|source| Lux3dError::CanonicalWeightsValidation {
                 message: format!("Trellis2 negative cond allocation failed: {source}"),
@@ -2204,6 +2272,90 @@ impl Trellis2Pipeline {
         device: &Device,
         ss_resolution: u32,
     ) -> Result<(Tensor, Vec<Vec<[i32; 3]>>)> {
+        self.sample_sparse_structure_many_mode(
+            cond,
+            neg_cond,
+            noise,
+            samples,
+            seed,
+            params,
+            device,
+            ss_resolution,
+            false,
+        )
+    }
+
+    /// Official zero-negative SS entry point (single sample): `neg_cond` is
+    /// the product of the internal `zeros_like(cond)` construction, so the
+    /// negative CFG branch may use the exact zero-context DiT path.
+    fn sample_sparse_structure_zero_neg(
+        &self,
+        cond: &Tensor,
+        neg_cond: &Tensor,
+        noise: Option<&Tensor>,
+        seed: u64,
+        params: &Trellis2SamplerParams,
+        device: &Device,
+        ss_resolution: u32,
+    ) -> Result<(Tensor, Vec<[i32; 3]>)> {
+        let (z_s, mut batch) = self.sample_sparse_structure_many_mode(
+            cond,
+            neg_cond,
+            noise,
+            1,
+            seed,
+            params,
+            device,
+            ss_resolution,
+            true,
+        )?;
+        Ok((
+            z_s,
+            batch
+                .pop()
+                .expect("sample_sparse_structure_many_mode(1) yields one coord set"),
+        ))
+    }
+
+    /// Official zero-negative SS entry point (batched, zero-neg contract).
+    #[allow(clippy::too_many_arguments)]
+    fn sample_sparse_structure_many_zero_neg(
+        &self,
+        cond: &Tensor,
+        neg_cond: &Tensor,
+        noise: Option<&Tensor>,
+        samples: usize,
+        seed: u64,
+        params: &Trellis2SamplerParams,
+        device: &Device,
+        ss_resolution: u32,
+    ) -> Result<(Tensor, Vec<Vec<[i32; 3]>>)> {
+        self.sample_sparse_structure_many_mode(
+            cond,
+            neg_cond,
+            noise,
+            samples,
+            seed,
+            params,
+            device,
+            ss_resolution,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn sample_sparse_structure_many_mode(
+        &self,
+        cond: &Tensor,
+        neg_cond: &Tensor,
+        noise: Option<&Tensor>,
+        samples: usize,
+        seed: u64,
+        params: &Trellis2SamplerParams,
+        device: &Device,
+        ss_resolution: u32,
+        neg_is_zero: bool,
+    ) -> Result<(Tensor, Vec<Vec<[i32; 3]>>)> {
         if samples == 0 {
             return Err(Lux3dError::InvalidInput(
                 "Trellis2 sparse structure needs at least one sample",
@@ -2262,17 +2414,32 @@ impl Trellis2Pipeline {
             );
             stage_start = std::time::Instant::now();
         }
-        let (z_s, _trace) = sample_dense(
-            &|x: &Tensor, t_model: f32, c: &Tensor| ss_dit.forward(x, t_model, c),
-            &noise,
-            &cond_batch,
-            &neg_cond_batch,
-            params,
-        )
+        let pos_model = |x: &Tensor, t_model: f32, c: &Tensor| ss_dit.forward(x, t_model, c);
+        let neg_model =
+            |x: &Tensor, t_model: f32, c: &Tensor| ss_dit.forward_zero_context(x, t_model, c);
+        let (z_s, _trace) = if neg_is_zero {
+            sample_dense_split(
+                &pos_model,
+                &neg_model,
+                &noise,
+                &cond_batch,
+                &neg_cond_batch,
+                params,
+            )
+        } else {
+            sample_dense(
+                &pos_model,
+                &noise,
+                &cond_batch,
+                &neg_cond_batch,
+                params,
+            )
+        }
         .map_err(|source| Lux3dError::CanonicalWeightsValidation {
             message: format!("Trellis2 SS sampling failed: {source}"),
         })?;
         drop(ss_dit);
+        self.drain_vulkan_stage_release("ss_flow", device)?;
         if stage_time {
             eprintln!(
                 "[stage] trellis2 ss sample: {:.2}s",
@@ -2296,6 +2463,7 @@ impl Trellis2Pipeline {
                     message: format!("Trellis2 SS decode failed: {source}"),
                 })?;
         drop(decoder);
+        self.drain_vulkan_stage_release("ss_dec", device)?;
         if stage_time {
             eprintln!(
                 "[stage] trellis2 ss decode: {:.2}s",
@@ -2353,6 +2521,35 @@ impl Trellis2Pipeline {
             seed,
             params,
             device,
+            false,
+        )
+    }
+
+    /// Official zero-negative shape SLAT entry point: `neg_cond` is known
+    /// all-zero from the internal `zeros_like` construction.
+    #[allow(clippy::too_many_arguments)]
+    fn sample_shape_slat_zero_neg(
+        &self,
+        cond: &Tensor,
+        neg_cond: &Tensor,
+        coords: &[[i32; 3]],
+        noise: Option<&Tensor>,
+        seed: u64,
+        params: &Trellis2SamplerParams,
+        device: &Device,
+    ) -> Result<Tensor> {
+        self.sample_shape_slat_stage(
+            "shape_dit_512",
+            Trellis2SlatConfig::shape_512(),
+            TRELLIS2_SHAPE_NOISE_SALT,
+            cond,
+            neg_cond,
+            coords,
+            noise,
+            seed,
+            params,
+            device,
+            true,
         )
     }
 
@@ -2394,6 +2591,7 @@ impl Trellis2Pipeline {
             seed,
             params,
             device,
+            true,
         )
     }
 
@@ -2416,24 +2614,46 @@ impl Trellis2Pipeline {
         seed: u64,
         params: &Trellis2SamplerParams,
         device: &Device,
+        neg_is_zero: bool,
     ) -> Result<Tensor> {
         let noise = match noise {
             Some(noise) => noise.clone(),
-            None => draw_slat_noise(coords.len(), seed, noise_salt, device)?,
+            None => draw_slat_noise_coords(coords, seed, noise_salt, device)?,
         };
         let dit = self.acquire_slat_dit(stage, config, device)?;
-        let (slat_norm, _trace) = sample_sparse(
-            &|x: &Tensor, t_model: f32, c: &Tensor, cs: &[[i32; 3]]| dit.forward(x, cs, t_model, c),
-            coords,
-            &noise,
-            cond,
-            neg_cond,
-            params,
-        )
+        // Coordinates are frozen for the whole stage: build the 3D RoPE tables
+        // once and reuse them across every Euler/CFG forward pass.
+        let (rope_cos, rope_sin) = dit
+            .prepare_rope_tables(coords, device)
+            .map_err(|source| Lux3dError::CanonicalWeightsValidation {
+                message: format!("Trellis2 shape SLAT sampling failed: {source}"),
+            })?;
+        let pos_model = |x: &Tensor, t_model: f32, c: &Tensor, _cs: &[[i32; 3]]| {
+            dit.forward_with_rope_tables(x, &rope_cos, &rope_sin, t_model, c)
+        };
+        let neg_model = |x: &Tensor, t_model: f32, c: &Tensor, _cs: &[[i32; 3]]| {
+            dit.forward_with_rope_tables_zero_context(x, &rope_cos, &rope_sin, t_model, c)
+        };
+        let (slat_norm, _trace) = if neg_is_zero {
+            sample_sparse_split(
+                &pos_model,
+                &neg_model,
+                coords,
+                &noise,
+                cond,
+                neg_cond,
+                params,
+            )
+        } else {
+            sample_sparse(&pos_model, coords, &noise, cond, neg_cond, params)
+        }
         .map_err(|source| Lux3dError::CanonicalWeightsValidation {
             message: format!("Trellis2 shape SLAT sampling failed: {source}"),
         })?;
+        drop(rope_cos);
+        drop(rope_sin);
         drop(dit);
+        self.drain_vulkan_stage_release(stage, device)?;
         self.denormalize_shape_slat(&slat_norm)
     }
 
@@ -2485,6 +2705,7 @@ impl Trellis2Pipeline {
                 message: format!("Trellis2 shape VAE upsample failed: {source}"),
             })?;
         drop(decoder);
+        self.drain_vulkan_stage_release("shape_dec", device)?;
         Ok(hr_coords)
     }
 
@@ -2550,7 +2771,7 @@ impl Trellis2Pipeline {
             }
         })?;
         let lr_slat =
-            self.sample_shape_slat(cond_lr, &neg_lr, coords, lr_noise, seed, params, device)?;
+            self.sample_shape_slat_zero_neg(cond_lr, &neg_lr, coords, lr_noise, seed, params, device)?;
         let (hr_upsampled_coords, quant_coords, hr_resolution) = self
             .upsample_and_quantize_shape_slat(
                 coords,
@@ -2642,7 +2863,7 @@ impl Trellis2Pipeline {
                 load_mark.elapsed().as_secs_f64()
             );
         }
-        decode_shape_mesh(
+        let decoded = decode_shape_mesh(
             &decoder,
             coords,
             slat_denorm,
@@ -2651,7 +2872,10 @@ impl Trellis2Pipeline {
         )
         .map_err(|source| Lux3dError::CanonicalWeightsValidation {
             message: format!("Trellis2 shape VAE decode failed: {source}"),
-        })
+        });
+        drop(decoder);
+        self.drain_vulkan_stage_release("shape_dec", device)?;
+        decoded
     }
 
     /// Re-normalize the de-normalized shape SLAT for the texture stage:
@@ -2773,13 +2997,27 @@ impl Trellis2Pipeline {
         }
         let noise = match noise {
             Some(noise) => noise.clone(),
-            None => draw_slat_noise(coords.len(), seed, TRELLIS2_TEX_NOISE_SALT, device)?,
+            None => draw_slat_noise_coords(coords, seed, TRELLIS2_TEX_NOISE_SALT, device)?,
         };
         let shape_slat_norm = self.normalize_shape_slat(shape_slat_denorm)?;
         let dit = self.acquire_tex_dit(stage, config, device)?;
+        // Coordinates are frozen for the whole stage: build the 3D RoPE tables
+        // once and reuse them across every Euler/CFG forward pass.
+        let (rope_cos, rope_sin) = dit
+            .prepare_rope_tables(coords, device)
+            .map_err(|source| Lux3dError::CanonicalWeightsValidation {
+                message: format!("Trellis2 texture SLAT sampling failed: {source}"),
+            })?;
         let (slat_norm, _trace) = sample_sparse(
-            &|x: &Tensor, t_model: f32, c: &Tensor, cs: &[[i32; 3]]| {
-                dit.forward(x, &shape_slat_norm, cs, t_model, c)
+            &|x: &Tensor, t_model: f32, c: &Tensor, _cs: &[[i32; 3]]| {
+                dit.forward_with_rope_tables(
+                    x,
+                    &shape_slat_norm,
+                    &rope_cos,
+                    &rope_sin,
+                    t_model,
+                    c,
+                )
             },
             coords,
             &noise,
@@ -2790,7 +3028,10 @@ impl Trellis2Pipeline {
         .map_err(|source| Lux3dError::CanonicalWeightsValidation {
             message: format!("Trellis2 texture SLAT sampling failed: {source}"),
         })?;
+        drop(rope_cos);
+        drop(rope_sin);
         drop(dit);
+        self.drain_vulkan_stage_release(stage, device)?;
         self.denormalize_tex_slat(&slat_norm)
     }
 
@@ -2835,6 +3076,7 @@ impl Trellis2Pipeline {
                 message: format!("Trellis2 texture VAE decode failed: {source}"),
             })?;
         drop(decoder);
+        self.drain_vulkan_stage_release("tex_dec", device)?;
         let attrs = pbr_attrs_from_raw(&decoded.feats).map_err(|source| {
             Lux3dError::CanonicalWeightsValidation {
                 message: format!("Trellis2 PBR postprocess failed: {source}"),
@@ -3185,7 +3427,7 @@ impl Trellis2Pipeline {
                  noise draw per stage)"
             );
         }
-        let (z_s, coords_by_sample) = self.sample_sparse_structure_many(
+        let (z_s, coords_by_sample) = self.sample_sparse_structure_many_zero_neg(
             cond,
             neg_cond,
             ss_noise,
@@ -3282,6 +3524,7 @@ impl Trellis2Pipeline {
                                 options.seed,
                                 &shape_params,
                                 device,
+                                true,
                             )?
                         }
                     };
@@ -3448,6 +3691,7 @@ impl Trellis2Pipeline {
                                 options.seed,
                                 &shape_params,
                                 device,
+                                true,
                             )?
                         }
                     };
@@ -3688,7 +3932,7 @@ impl Trellis2Pipeline {
         let (z_s, ss_coords) = match coords_override {
             Some(coords) => (None, coords),
             None => {
-                let (z_s, coords) = self.sample_sparse_structure(
+                let (z_s, coords) = self.sample_sparse_structure_zero_neg(
                     cond_ss,
                     neg_cond,
                     ss_noise,
@@ -3735,6 +3979,7 @@ impl Trellis2Pipeline {
                 options.seed,
                 shape_params,
                 device,
+                true,
             )?,
         };
         stage_done!("shape spatial");
@@ -3894,7 +4139,7 @@ impl Trellis2Pipeline {
         let (z_s, ss_coords) = match coords_override {
             Some(coords) => (None, coords),
             None => {
-                let (z_s, coords) = self.sample_sparse_structure(
+                let (z_s, coords) = self.sample_sparse_structure_zero_neg(
                     cond,
                     neg_cond,
                     ss_noise,
@@ -3930,7 +4175,7 @@ impl Trellis2Pipeline {
                 }
                 latent.clone()
             }
-            None => self.sample_shape_slat(
+            None => self.sample_shape_slat_zero_neg(
                 cond,
                 neg_cond,
                 &ss_coords,
@@ -4996,6 +5241,50 @@ mod tests {
             Trellis2Rng::new(seed ^ TRELLIS2_TEX_NOISE_SALT).randn(rows * 32),
             "single-sample texture SLAT draw order changed"
         );
+    }
+
+    /// Coordinate-keyed SLAT noise keeps every voxel's 32 normals stable when
+    /// the coordinate list gains/drops a voxel or is reordered, so a single
+    /// near-threshold SS flip cannot reshuffle every later row's noise.
+    #[test]
+    fn slat_noise_coords_is_keyed_by_voxel_not_row_position() {
+        let device = Device::Cpu;
+        let seed = 42_u64;
+        let coords = [[3, 4, 5], [7, 8, 9], [10, 11, 12]];
+        let with_extra = [[1, 2, 3], [3, 4, 5], [7, 8, 9], [10, 11, 12]];
+        let base = tensor_values(
+            &draw_slat_noise_coords(&coords, seed, TRELLIS2_SHAPE_NOISE_SALT, &device)
+                .expect("base draw"),
+        );
+        let shifted = tensor_values(
+            &draw_slat_noise_coords(&with_extra, seed, TRELLIS2_SHAPE_NOISE_SALT, &device)
+                .expect("shifted draw"),
+        );
+        assert!(base.iter().all(|v| v.is_finite()));
+        for (i, coord) in coords.iter().enumerate() {
+            let j = with_extra
+                .iter()
+                .position(|c| c == coord)
+                .expect("extra list keeps all base coords");
+            assert_eq!(
+                &base[i * 32..(i + 1) * 32],
+                &shifted[j * 32..(j + 1) * 32],
+                "coord {coord:?} noise changed when another voxel was inserted"
+            );
+        }
+        let reversed = [[10, 11, 12], [7, 8, 9], [3, 4, 5]];
+        let rev = tensor_values(
+            &draw_slat_noise_coords(&reversed, seed, TRELLIS2_SHAPE_NOISE_SALT, &device)
+                .expect("reversed draw"),
+        );
+        for (i, coord) in reversed.iter().enumerate() {
+            let j = coords.iter().position(|c| c == coord).expect("coord present");
+            assert_eq!(
+                &rev[i * 32..(i + 1) * 32],
+                &base[j * 32..(j + 1) * 32],
+                "coord {coord:?} noise depends on row order"
+            );
+        }
     }
 
     /// The `[1, L, C]` conditioning pass is tiled over the batch, and a

@@ -114,6 +114,31 @@ impl Trellis2TexDit {
         let x = concat_tex_input(noise_feats, shape_slat_norm)?;
         self.inner.forward(&x, coords, t_model, cond)
     }
+
+    /// Build the texture stage's 3D RoPE tables once for its fixed coords;
+    /// pass them to [`Self::forward_with_rope_tables`] on every forward.
+    pub(crate) fn prepare_rope_tables(
+        &self,
+        coords: &[[i32; 3]],
+        device: &candle_core::Device,
+    ) -> CandleResult<(Tensor, Tensor)> {
+        self.inner.prepare_rope_tables(coords, device)
+    }
+
+    /// Same as [`Self::forward`] with the cached stage RoPE tables.
+    pub(crate) fn forward_with_rope_tables(
+        &self,
+        noise_feats: &Tensor,
+        shape_slat_norm: &Tensor,
+        rope_cos: &Tensor,
+        rope_sin: &Tensor,
+        t_model: f32,
+        cond: &Tensor,
+    ) -> CandleResult<Tensor> {
+        let x = concat_tex_input(noise_feats, shape_slat_norm)?;
+        self.inner
+            .forward_with_rope_tables(&x, rope_cos, rope_sin, t_model, cond)
+    }
 }
 
 /// `sp.sparse_cat([x, concat_cond], dim=-1)`: noise feats first, the

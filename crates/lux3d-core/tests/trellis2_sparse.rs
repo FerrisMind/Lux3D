@@ -291,12 +291,12 @@ fn sparse_conv_loader_transposes_flex_gemm_layout() {
         let kd = k / 9;
         let kh = (k % 9) / 3;
         let kw = k % 3;
-        // The loader stores each offset as `[Cin, Cout]`.
+        // The loader stores each offset as physical `[Cout, Cin]`.
         let w = kernels[k].to_vec2::<f32>().expect("kernel");
         for o in 0..COUT {
             for c in 0..CIN {
                 let expected = values[(o * 27 + kd * 9 + kh * 3 + kw) * CIN + c];
-                assert_eq!(w[c][o], expected, "k={k} o={o} c={c}");
+                assert_eq!(w[o][c], expected, "k={k} o={o} c={c}");
             }
         }
     }

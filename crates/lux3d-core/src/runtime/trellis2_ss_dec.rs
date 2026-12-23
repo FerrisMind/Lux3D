@@ -59,10 +59,12 @@ fn get_f32(
 /// cross-correlation, zero padding, stride 1).
 #[derive(Debug)]
 pub(crate) struct Conv3d {
-    /// Per-offset kernels `[in_channels, out_channels]` F32, `k = kd*9 +
-    /// kh*3 + kw`, each a standalone contiguous tensor with start offset 0.
+    /// Per-offset kernels `[out_channels, in_channels]` F32, `k = kd*9 +
+    /// kh*3 + kw`, each a standalone contiguous tensor with start offset 0,
+    /// consumed through a logical `[in_channels, out_channels]` transpose view
+    /// so the backend's RHS transpose is already contiguous.
     ///
-    /// Keeping them as views into one `[27, C, O]` tensor looked cheaper at
+    /// Keeping them as views into one `[27, O, C]` tensor looked cheaper at
     /// load time but was catastrophic on Vulkan: a view with a start offset
     /// above 65535 elements (any `k > 0` at C=512) makes candle's
     /// RHS-transpose fallback materialize the kernel through
@@ -89,15 +91,21 @@ impl Conv3d {
             (out_channels, in_channels, kernel, kernel, kernel),
             "weight",
         )?;
-        // [O, C, kd, kh, kw] -> [27, C, O]: flatten the kernel axes in memory
-        // order (kw fastest), then split into per-offset owned `[C, O]`
-        // tensors so each matmul consumes the kernel directly.
+        // [O, C, kd, kh, kw] -> [27, O, C]: flatten the kernel axes in memory
+        // order (kw fastest), then split into per-offset owned `[O, C]`
+        // tensors so each matmul receives a zero-copy logical `[C, O]`
+        // transpose view whose physical RHS orientation is already contiguous.
         let weight27 = weight
             .reshape((out_channels, in_channels, kernel * kernel * kernel))?
-            .permute((2, 1, 0))?
+            .permute((2, 0, 1))?
             .contiguous()?;
         let kernels = (0..kernel * kernel * kernel)
-            .map(|k| weight27.narrow(0, k, 1)?.squeeze(0)?.affine(1.0, 0.0))
+            .map(|k| {
+                weight27
+                    .narrow(0, k, 1)?
+                    .squeeze(0)?
+                    .affine(1.0, 0.0)
+            })
             .collect::<CandleResult<Vec<_>>>()?;
         let bias = if bias {
             Some(get_f32(&vb, out_channels, "bias")?)
@@ -132,12 +140,12 @@ impl Conv3d {
         }
         let groups = self.out_channels / SUBVOXELS;
         for kernel in &mut self.kernels {
-            let (cin, cout) = kernel.dims2()?;
+            let (cout, cin) = kernel.dims2()?;
             *kernel = kernel
-                .reshape((cin, groups, SUBVOXELS))?
-                .permute((0, 2, 1))?
+                .reshape((groups, SUBVOXELS, cin))?
+                .permute((1, 0, 2))?
                 .contiguous()?
-                .reshape((cin, cout))?;
+                .reshape((cout, cin))?;
         }
         if let Some(bias) = self.bias.take() {
             let cout = bias.dim(0)?;
@@ -217,7 +225,8 @@ impl Conv3d {
                         .contiguous()?
                         .reshape((batch * tokens, in_channels))?;
                     let k = kd_offset * 9 + kh_offset * 3 + kw_offset;
-                    let part = columns.matmul(&self.kernels[k])?; // [B*XYZ, O]
+                    let k_t = self.kernels[k].t()?;
+                    let part = columns.matmul(&k_t)?; // [B*XYZ, O]
                     acc = Some(match acc {
                         None => part,
                         Some(existing) => existing.add(&part)?,
@@ -666,7 +675,7 @@ mod tests {
         let bias = Tensor::from_vec(vec![0.25_f32, -0.5, 1.0], out_ch, &device).expect("b");
         let weight27 = weight
             .reshape((out_ch, in_ch, 27))
-            .and_then(|t| t.permute((2, 1, 0)))
+            .and_then(|t| t.permute((2, 0, 1)))
             .and_then(|t| t.contiguous())
             .expect("weight27");
         let kernels = (0..27)

@@ -62,10 +62,39 @@ impl Rmbg2Outputs {
 }
 
 #[derive(Debug)]
-pub struct Rmbg2Model {
+struct Rmbg2Loaded {
     bb: SwinTransformer,
     squeeze: BasicDecBlk,
     decoder: Decoder,
+}
+
+#[derive(Debug, Clone)]
+enum Rmbg2Source {
+    /// Canonical package directory / manifest / standalone GGUF directory.
+    Canonical(std::path::PathBuf),
+    /// Raw `model.safetensors` file.
+    RawFile(std::path::PathBuf),
+}
+
+#[derive(Debug)]
+enum Rmbg2Inner {
+    /// Weights supplied as an in-memory VarBuilder (tests / direct callers).
+    Loaded(Rmbg2Loaded),
+    /// Path-backed model: weights are uploaded lazily on the first forward
+    /// and then retained for the rest of the model's lifetime. TRELLIS.2
+    /// creates one model per run, so this avoids pinning the F32 RMBG-2.0
+    /// (~0.84 GiB) during all DiT/VAE stages for RGBA inputs that never
+    /// invoke background removal, without reloading weights between
+    /// forwards when background removal is used.
+    Lazy {
+        source: Rmbg2Source,
+        loaded: std::sync::OnceLock<Rmbg2Loaded>,
+    },
+}
+
+#[derive(Debug)]
+pub struct Rmbg2Model {
+    inner: Rmbg2Inner,
     device: Device,
     dtype: DType,
 }
@@ -75,21 +104,111 @@ impl Rmbg2Model {
         let _ = cfg;
         let device = vb.device().clone();
         let dtype = vb.dtype();
-        let bb = SwinTransformer::load(vb.pp("bb"))?;
-        let squeeze = BasicDecBlk::load(5760, 3072, vb.pp("squeeze_module").pp("0"))?;
-        let decoder = Decoder::load(&[3072, 1536, 768, 384], vb.pp("decoder"))?;
+        let inner = Rmbg2Inner::Loaded(Self::load_loaded_from_vb(vb)?);
         Ok(Self {
-            bb,
-            squeeze,
-            decoder,
+            inner,
             device,
             dtype,
         })
     }
 
-    /// Load RMBG-2.0 from a canonical package directory, a standalone
-    /// `model.gguf`, a raw `models/RMBG-2.0` directory, or a raw
-    /// `model.safetensors` file.
+    fn load_loaded_from_vb(vb: VarBuilder) -> Result<Rmbg2Loaded> {
+        let bb = SwinTransformer::load(vb.pp("bb"))?;
+        let squeeze = BasicDecBlk::load(5760, 3072, vb.pp("squeeze_module").pp("0"))?;
+        let decoder = Decoder::load(&[3072, 1536, 768, 384], vb.pp("decoder"))?;
+        Ok(Rmbg2Loaded {
+            bb,
+            squeeze,
+            decoder,
+        })
+    }
+
+    fn load_loaded(
+        source: &Rmbg2Source,
+        device: &Device,
+        dtype: DType,
+    ) -> crate::Result<Rmbg2Loaded> {
+        match source {
+            Rmbg2Source::Canonical(path) => {
+                let paths = load_auxiliary_canonical_weights(path, "rmbg2")?;
+                let vb = unsafe { paths.var_builder(dtype, device) }.map_err(|source| {
+                    crate::error::Lux3dError::CanonicalWeightsValidation {
+                        message: format!(
+                            "failed to open RMBG-2.0 package `{}`: {source}",
+                            path.display()
+                        ),
+                    }
+                })?;
+                Self::load_loaded_from_vb(vb).map_err(|source| {
+                    crate::error::Lux3dError::CanonicalWeightsValidation {
+                        message: format!("failed to load RMBG-2.0: {source}"),
+                    }
+                })
+            }
+            Rmbg2Source::RawFile(weights) => {
+                // SAFETY: the mmap-backed builder's tensors are owned by the
+                // loaded model for the duration of this call; the file is
+                // read-only and outlives it.
+                let vb = unsafe {
+                    VarBuilder::from_mmaped_safetensors(
+                        std::slice::from_ref(weights),
+                        dtype,
+                        device,
+                    )
+                }
+                .map_err(
+                    |source| crate::error::Lux3dError::CanonicalWeightsValidation {
+                        message: format!(
+                            "failed to open raw RMBG-2.0 weights `{}`: {source}",
+                            weights.display()
+                        ),
+                    },
+                )?;
+                Self::load_loaded_from_vb(vb).map_err(|source| {
+                    crate::error::Lux3dError::CanonicalWeightsValidation {
+                        message: format!("failed to load RMBG-2.0: {source}"),
+                    }
+                })
+            }
+        }
+    }
+
+    fn with_loaded<T>(&self, f: impl FnOnce(&Rmbg2Loaded) -> Result<T>) -> Result<T> {
+        match &self.inner {
+            Rmbg2Inner::Loaded(loaded) => f(loaded),
+            Rmbg2Inner::Lazy { source, loaded } => {
+                let weights = match loaded.get() {
+                    Some(weights) => weights,
+                    None => {
+                        let weights = Self::load_loaded(source, &self.device, self.dtype)
+                            .map_err(|err| candle_core::Error::Msg(err.to_string()))?;
+                        let _ = loaded.set(weights);
+                        loaded.get().expect("RMBG-2.0 lazy load cache initialized")
+                    }
+                };
+                f(weights)
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn loaded(&self) -> &Rmbg2Loaded {
+        match &self.inner {
+            Rmbg2Inner::Loaded(loaded) => loaded,
+            Rmbg2Inner::Lazy { source, loaded } => {
+                if loaded.get().is_none() {
+                    let weights = Self::load_loaded(source, &self.device, self.dtype)
+                        .expect("RMBG-2.0 test weights");
+                    let _ = loaded.set(weights);
+                }
+                loaded.get().expect("RMBG-2.0 lazy load cache initialized")
+            }
+        }
+    }
+
+    /// Validate the backing path and store it without copying weights to the
+    /// device. The actual mmap/upload happens lazily on first forward and the
+    /// weights remain cached on the model afterwards.
     pub fn load_from_path(path: &std::path::Path, device: &Device) -> crate::Result<Self> {
         let wguf = path.is_file()
             && path
@@ -98,48 +217,45 @@ impl Rmbg2Model {
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("gguf"));
         let has_manifest = path.is_dir() && path.join("manifest.json").is_file();
         let has_gguf = path.is_dir() && path.join("model.gguf").is_file();
-        if wguf || has_manifest || (has_gguf && !path.join("model.safetensors").is_file()) {
-            let paths = load_auxiliary_canonical_weights(path, "rmbg2")?;
-            let vb = unsafe { paths.var_builder(DType::F32, device) }.map_err(|source| {
-                crate::error::Lux3dError::CanonicalWeightsValidation {
-                    message: format!(
-                        "failed to open RMBG-2.0 package `{}`: {source}",
-                        path.display()
-                    ),
-                }
-            })?;
-            return Self::load(&Rmbg2Config, vb).map_err(|source| {
-                crate::error::Lux3dError::CanonicalWeightsValidation {
-                    message: format!("failed to load RMBG-2.0: {source}"),
-                }
-            });
-        }
-        let weights = if path.is_file() {
-            path.to_path_buf()
+        let source = if wguf
+            || has_manifest
+            || (has_gguf && !path.join("model.safetensors").is_file())
+        {
+            // Validate the package manifest/file set now, matching the old
+            // eager load's error timing, but defer uploading weights.
+            let _ = load_auxiliary_canonical_weights(path, "rmbg2")?;
+            Rmbg2Source::Canonical(path.to_path_buf())
         } else {
-            let candidate = path.join("model.safetensors");
-            if !candidate.is_file() {
-                return Err(crate::error::Lux3dError::MissingWeightFile { path: candidate });
-            }
-            candidate
+            let weights = if path.is_file() {
+                path.to_path_buf()
+            } else {
+                let candidate = path.join("model.safetensors");
+                if !candidate.is_file() {
+                    return Err(crate::error::Lux3dError::MissingWeightFile { path: candidate });
+                }
+                candidate
+            };
+            // Validate that the file opens as safetensors without uploading
+            // tensor data to the device.
+            let _ = unsafe {
+                candle_core::safetensors::MmapedSafetensors::new(&weights).map_err(|source| {
+                    crate::error::Lux3dError::CanonicalWeightsValidation {
+                        message: format!(
+                            "failed to open raw RMBG-2.0 weights `{}`: {source}",
+                            weights.display()
+                        ),
+                    }
+                })?
+            };
+            Rmbg2Source::RawFile(weights)
         };
-        // SAFETY: the mmap-backed builder's tensors are owned by the returned
-        // model; the file is read-only and outlives the load call.
-        let vb = unsafe {
-            VarBuilder::from_mmaped_safetensors(std::slice::from_ref(&weights), DType::F32, device)
-        }
-        .map_err(
-            |source| crate::error::Lux3dError::CanonicalWeightsValidation {
-                message: format!(
-                    "failed to open raw RMBG-2.0 weights `{}`: {source}",
-                    weights.display()
-                ),
+        Ok(Self {
+            inner: Rmbg2Inner::Lazy {
+                source,
+                loaded: std::sync::OnceLock::new(),
             },
-        )?;
-        Self::load(&Rmbg2Config, vb).map_err(|source| {
-            crate::error::Lux3dError::CanonicalWeightsValidation {
-                message: format!("failed to load RMBG-2.0: {source}"),
-            }
+            device: device.clone(),
+            dtype: DType::F32,
         })
     }
 
@@ -198,23 +314,32 @@ impl Rmbg2Model {
     }
 
     pub fn forward_outputs(&self, input: &Tensor) -> Result<Rmbg2Outputs> {
-        let (enc, cxt) = self.forward_enc(input)?;
-        let x4 = self.squeeze.forward(&cxt)?;
-        let out = self.decoder.forward(input, &enc, x4)?;
-        Ok(Rmbg2Outputs {
-            m4: out.m4,
-            m3: out.m3,
-            m2: out.m2,
-            logits: out.logits,
+        self.with_loaded(|loaded| {
+            let (enc, cxt) = Self::forward_enc_loaded(loaded, input)?;
+            let x4 = loaded.squeeze.forward(&cxt)?;
+            let out = loaded.decoder.forward(input, &enc, x4)?;
+            Ok(Rmbg2Outputs {
+                m4: out.m4,
+                m3: out.m3,
+                m2: out.m2,
+                logits: out.logits,
+            })
         })
     }
 
     /// Encoder half of `BiRefNet.forward_enc`, including the multi-scale
     /// concatenation used by `mul_scl_ipt == "cat"` and the context tensor.
     pub(crate) fn forward_enc(&self, input: &Tensor) -> Result<([Tensor; 4], Tensor)> {
+        self.with_loaded(|loaded| Self::forward_enc_loaded(loaded, input))
+    }
+
+    fn forward_enc_loaded(
+        loaded: &Rmbg2Loaded,
+        input: &Tensor,
+    ) -> Result<([Tensor; 4], Tensor)> {
         let (b, _, h, w) = input.dims4()?;
-        let full = self.bb.forward(input)?;
-        let half = self
+        let full = loaded.bb.forward(input)?;
+        let half = loaded
             .bb
             .forward(&input.upsample_bilinear2d(h / 2, w / 2, true)?)?;
 
@@ -1369,7 +1494,7 @@ mod tests {
         let (_, _, h, w) = input.dims4().unwrap();
 
         // Backbone stages, full and half-size branch.
-        let full = model.bb.forward(&input).unwrap();
+        let full = model.loaded().bb.forward(&input).unwrap();
         for (i, got) in full.iter().enumerate() {
             let want = tensor(
                 load_golden(&mut npz, &format!("bb_full_x{}", i + 1)),
@@ -1380,7 +1505,7 @@ mod tests {
             assert!(d < 1e-3, "bb_full_x{} diff {d}", i + 1);
         }
         let half_input = input.upsample_bilinear2d(h / 2, w / 2, true).unwrap();
-        let half = model.bb.forward(&half_input).unwrap();
+        let half = model.loaded().bb.forward(&half_input).unwrap();
         for (i, got) in half.iter().enumerate() {
             let want = tensor(
                 load_golden(&mut npz, &format!("bb_half_x{}", i + 1)),
@@ -1401,13 +1526,13 @@ mod tests {
         let want = tensor(load_golden(&mut npz, "x4_cxt"), &device);
         assert!(max_abs_diff(&cxt, &want) < 1e-3);
 
-        let squeezed = model.squeeze.forward(&cxt).unwrap();
+        let squeezed = model.loaded().squeeze.forward(&cxt).unwrap();
         let want = tensor(load_golden(&mut npz, "squeeze"), &device);
         let d = max_abs_diff(&squeezed, &want);
         eprintln!("squeeze max abs diff {d:e}");
         assert!(d < 1e-3, "squeeze diff {d}");
 
-        let ipt5 = model
+        let ipt5 = model.loaded()
             .decoder
             .ipt_blk5
             .forward(&patches_batch(&input, &squeezed).unwrap())
@@ -1422,7 +1547,7 @@ mod tests {
         let dec4_input = Tensor::cat(&[squeezed.clone(), ipt5], 1).unwrap();
         let want = tensor(load_golden(&mut npz, "dec4_input"), &device);
         eprintln!("dec4_input diff {:e}", max_abs_diff(&dec4_input, &want));
-        let outputs = model.decoder.forward(&input, &enc, squeezed).unwrap();
+        let outputs = model.loaded().decoder.forward(&input, &enc, squeezed).unwrap();
         for (name, got, tol) in [
             ("p4", &outputs.p4, 2e-3),
             ("p3", &outputs.p3, 2e-3),
@@ -1437,7 +1562,7 @@ mod tests {
         }
         let (ih, iw) = (input.dim(2).unwrap(), input.dim(3).unwrap());
         let p1_up = outputs.p1.upsample_bilinear2d(ih, iw, true).unwrap();
-        let ipt1 = model
+        let ipt1 = model.loaded()
             .decoder
             .ipt_blk1
             .forward(&patches_batch(&input, &p1_up).unwrap())
@@ -1481,7 +1606,7 @@ mod tests {
         let mut npz =
             ndarray_npy::NpzReader::new(std::fs::File::open(trace_path).unwrap()).unwrap();
         let input = tensor(load_golden(&mut npz, "input"), &device);
-        let block = &model.squeeze;
+        let block = &model.loaded().squeeze;
         let x = block.conv_in.forward(&input).unwrap();
         let d = max_abs_diff(&x, &tensor(load_golden(&mut npz, "conv_in"), &device));
         eprintln!("conv_in diff {d:e}");
@@ -1726,27 +1851,27 @@ mod tests {
             "cxt cross-device max diff {}",
             max_abs_diff(&cxt_cpu, &cxt_gpu_host)
         );
-        let sq_cpu = model_cpu.squeeze.forward(&cxt_cpu).unwrap();
-        let sq_gpu = model_gpu.squeeze.forward(&cxt_gpu).unwrap();
+        let sq_cpu = model_cpu.loaded().squeeze.forward(&cxt_cpu).unwrap();
+        let sq_gpu = model_gpu.loaded().squeeze.forward(&cxt_gpu).unwrap();
         eprintln!(
             "squeeze cross-device max diff {}",
             max_abs_diff(&sq_cpu, &sq_gpu.to_device(&cpu).unwrap())
         );
-        let out_cpu = model_cpu.decoder.forward(&t_cpu, &enc_cpu, sq_cpu).unwrap();
-        let out_gpu = model_gpu.decoder.forward(&t_gpu, &enc_gpu, sq_gpu).unwrap();
+        let out_cpu = model_cpu.loaded().decoder.forward(&t_cpu, &enc_cpu, sq_cpu).unwrap();
+        let out_gpu = model_gpu.loaded().decoder.forward(&t_gpu, &enc_gpu, sq_gpu).unwrap();
         let attn2_cpu = candle_nn::ops::sigmoid(
-            &model_cpu
+            &model_cpu.loaded()
                 .decoder
                 .gdt_attn_2
-                .forward(&model_cpu.decoder.gdt_convs_2.forward(&out_cpu.p2).unwrap())
+                .forward(&model_cpu.loaded().decoder.gdt_convs_2.forward(&out_cpu.p2).unwrap())
                 .unwrap(),
         )
         .unwrap();
         let attn2_gpu = candle_nn::ops::sigmoid(
-            &model_gpu
+            &model_gpu.loaded()
                 .decoder
                 .gdt_attn_2
-                .forward(&model_gpu.decoder.gdt_convs_2.forward(&out_gpu.p2).unwrap())
+                .forward(&model_gpu.loaded().decoder.gdt_convs_2.forward(&out_gpu.p2).unwrap())
                 .unwrap(),
         )
         .unwrap();
@@ -1760,12 +1885,12 @@ mod tests {
             "p2_gdt cross-device max diff {}",
             max_abs_diff(&p2g_cpu, &p2g_gpu.to_device(&cpu).unwrap())
         );
-        let lat_cpu = model_cpu
+        let lat_cpu = model_cpu.loaded()
             .decoder
             .lateral_block2
             .forward(&enc_cpu[0])
             .unwrap();
-        let lat_gpu = model_gpu
+        let lat_gpu = model_gpu.loaded()
             .decoder
             .lateral_block2
             .forward(&enc_gpu[0])
@@ -1794,20 +1919,20 @@ mod tests {
             "patches2 cross-device max diff {}",
             max_abs_diff(&patches2_cpu, &patches2_gpu.to_device(&cpu).unwrap())
         );
-        let ipt2_cpu = model_cpu.decoder.ipt_blk2.forward(&patches2_cpu).unwrap();
-        let ipt2_gpu = model_gpu.decoder.ipt_blk2.forward(&patches2_gpu).unwrap();
+        let ipt2_cpu = model_cpu.loaded().decoder.ipt_blk2.forward(&patches2_cpu).unwrap();
+        let ipt2_gpu = model_gpu.loaded().decoder.ipt_blk2.forward(&patches2_gpu).unwrap();
         eprintln!(
             "ipt2 cross-device max diff {}",
             max_abs_diff(&ipt2_cpu, &ipt2_gpu.to_device(&cpu).unwrap())
         );
         let dec1_in_cpu = Tensor::cat(&[p1pre_cpu.clone(), ipt2_cpu], 1).unwrap();
         let dec1_in_gpu = Tensor::cat(&[p1pre_gpu.clone(), ipt2_gpu], 1).unwrap();
-        let dec1_cpu = model_cpu
+        let dec1_cpu = model_cpu.loaded()
             .decoder
             .decoder_block1
             .forward(&dec1_in_cpu)
             .unwrap();
-        let dec1_gpu = model_gpu
+        let dec1_gpu = model_gpu.loaded()
             .decoder
             .decoder_block1
             .forward(&dec1_in_gpu)
@@ -1823,12 +1948,12 @@ mod tests {
             "p1_up cross-device max diff {}",
             max_abs_diff(&p1up_cpu, &p1up_gpu.to_device(&cpu).unwrap())
         );
-        let ipt1_cpu = model_cpu
+        let ipt1_cpu = model_cpu.loaded()
             .decoder
             .ipt_blk1
             .forward(&patches_batch(&t_cpu, &p1up_cpu).unwrap())
             .unwrap();
-        let ipt1_gpu = model_gpu
+        let ipt1_gpu = model_gpu.loaded()
             .decoder
             .ipt_blk1
             .forward(&patches_batch(&t_gpu, &p1up_gpu).unwrap())
@@ -1924,8 +2049,8 @@ mod tests {
             let values: Vec<f32> = (0..n).map(|i| ((i % 97) as f32 - 48.0) * 0.01).collect();
             let t_cpu = Tensor::from_vec(values.clone(), (1, 240, size, size), &cpu).unwrap();
             let t_gpu = Tensor::from_vec(values, (1, 240, size, size), &gpu).unwrap();
-            let out_cpu = model_cpu.decoder.conv_out1.forward(&t_cpu).unwrap();
-            let out_gpu = model_gpu
+            let out_cpu = model_cpu.loaded().decoder.conv_out1.forward(&t_cpu).unwrap();
+            let out_gpu = model_gpu.loaded()
                 .decoder
                 .conv_out1
                 .forward(&t_gpu)

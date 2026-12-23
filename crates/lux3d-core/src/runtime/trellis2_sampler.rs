@@ -151,6 +151,57 @@ fn std_over_non_batch(xs: &Tensor) -> CandleResult<Tensor> {
     var.sqrt()?.reshape(shape)
 }
 
+/// Split-closure variant of [`guided_velocity`]: the conditional pass calls
+/// `pos_model` and the unconditional pass calls `neg_model`. Callers use it
+/// to route an explicitly known all-zero negative conditioning through a
+/// model's exact zero-context path while leaving arbitrary negative
+/// conditioning on the ordinary model path.
+pub fn guided_velocity_split<P, N>(
+    pos_model: &P,
+    neg_model: &N,
+    x_t: &Tensor,
+    t: f64,
+    pos_cond: &Tensor,
+    neg_cond: &Tensor,
+    params: &Trellis2SamplerParams,
+) -> CandleResult<Tensor>
+where
+    P: Fn(&Tensor, f32, &Tensor) -> CandleResult<Tensor>,
+    N: Fn(&Tensor, f32, &Tensor) -> CandleResult<Tensor>,
+{
+    let t_model = (1000.0 * t) as f32;
+    let applies_cfg = params.guidance_interval[0] <= t && t <= params.guidance_interval[1];
+    let strength = if applies_cfg {
+        params.guidance_strength
+    } else {
+        1.0
+    };
+    if strength == 1.0 {
+        return pos_model(x_t, t_model, pos_cond);
+    }
+    if strength == 0.0 {
+        return neg_model(x_t, t_model, neg_cond);
+    }
+    let v_pos = pos_model(x_t, t_model, pos_cond)?;
+    let v_neg = neg_model(x_t, t_model, neg_cond)?;
+    let pred = v_pos
+        .affine(strength, 0.0)?
+        .add(&v_neg.affine(1.0 - strength, 0.0)?)?;
+    if params.guidance_rescale > 0.0 {
+        let x0_pos = pred_to_xstart(x_t, t, &v_pos, params.sigma_min)?;
+        let x0_cfg = pred_to_xstart(x_t, t, &pred, params.sigma_min)?;
+        let std_pos = std_over_non_batch(&x0_pos)?;
+        let std_cfg = std_over_non_batch(&x0_cfg)?;
+        let ratio = std_pos.broadcast_div(&std_cfg)?;
+        let x0_res = x0_cfg.broadcast_mul(&ratio)?;
+        let x0 = x0_res
+            .affine(params.guidance_rescale, 0.0)?
+            .add(&x0_cfg.affine(1.0 - params.guidance_rescale, 0.0)?)?;
+        return xstart_to_pred(x_t, t, &x0, params.sigma_min);
+    }
+    Ok(pred)
+}
+
 /// One guided model evaluation: guidance interval + CFG mixing + rescale.
 /// `model` receives `(x_t, t_model = 1000 * t, cond)`.
 pub fn guided_velocity<F>(
@@ -232,6 +283,50 @@ where
     Ok((sample, trace))
 }
 
+/// Split-closure variant of [`sample_dense`]: conditional and unconditional
+/// passes use distinct models while schedule/CFG/rescale math stays
+/// identical.
+pub fn sample_dense_split<P, N>(
+    pos_model: &P,
+    neg_model: &N,
+    noise: &Tensor,
+    pos_cond: &Tensor,
+    neg_cond: &Tensor,
+    params: &Trellis2SamplerParams,
+) -> CandleResult<(Tensor, Trellis2SampleTrace)>
+where
+    P: Fn(&Tensor, f32, &Tensor) -> CandleResult<Tensor>,
+    N: Fn(&Tensor, f32, &Tensor) -> CandleResult<Tensor>,
+{
+    let schedule = ss_t_schedule(params.steps, params.rescale_t);
+    let mut trace = Trellis2SampleTrace {
+        t_pairs: Vec::with_capacity(params.steps),
+        x_t_steps: Vec::with_capacity(params.steps),
+        pred_x0_steps: Vec::with_capacity(params.steps),
+    };
+    let mut sample = noise.clone();
+    for index in 0..params.steps {
+        let t = schedule[index];
+        let t_prev = schedule[index + 1];
+        let v = guided_velocity_split(
+            pos_model,
+            neg_model,
+            &sample,
+            t,
+            pos_cond,
+            neg_cond,
+            params,
+        )?;
+        let (x0, _eps) = v_to_xstart_eps(&sample, t, &v, params.sigma_min)?;
+        let next = sample.sub(&v.affine(t - t_prev, 0.0)?)?;
+        trace.t_pairs.push((t, t_prev));
+        trace.pred_x0_steps.push(x0);
+        trace.x_t_steps.push(next.clone());
+        sample = next;
+    }
+    Ok((sample, trace))
+}
+
 /// Sparse SLAT sampling entry point: Euler/CFG over `[N, C]` feature rows on
 /// FIXED coordinates (the voxel structure is decided by the SS stage and does
 /// not change during SLAT sampling). The Euler/CFG math is exactly
@@ -251,4 +346,159 @@ where
     let coords = coords.to_vec();
     let model = |x: &Tensor, t_model: f32, cond: &Tensor| model(x, t_model, cond, &coords);
     sample_dense(&model, noise_feats, pos_cond, neg_cond, params)
+}
+
+/// Split-closure variant of [`sample_sparse`] for explicitly known all-zero
+/// negative conditioning. Both closures receive the frozen coordinate list.
+pub fn sample_sparse_split<M, N>(
+    pos_model: &M,
+    neg_model: &N,
+    coords: &[[i32; 3]],
+    noise_feats: &Tensor,
+    pos_cond: &Tensor,
+    neg_cond: &Tensor,
+    params: &Trellis2SamplerParams,
+) -> CandleResult<(Tensor, Trellis2SampleTrace)>
+where
+    M: Fn(&Tensor, f32, &Tensor, &[[i32; 3]]) -> CandleResult<Tensor>,
+    N: Fn(&Tensor, f32, &Tensor, &[[i32; 3]]) -> CandleResult<Tensor>,
+{
+    let coords = coords.to_vec();
+    let pos_model = |x: &Tensor, t_model: f32, cond: &Tensor| pos_model(x, t_model, cond, &coords);
+    let neg_model = |x: &Tensor, t_model: f32, cond: &Tensor| neg_model(x, t_model, cond, &coords);
+    sample_dense_split(&pos_model, &neg_model, noise_feats, pos_cond, neg_cond, params)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use candle_core::Device;
+
+    fn tensor_values(xs: &Tensor) -> Vec<f32> {
+        xs.flatten_all()
+            .expect("flatten")
+            .to_vec1::<f32>()
+            .expect("values")
+    }
+
+    /// Split closures must produce the exact same samples as the single
+    /// closure API for dense and sparse expectations.
+    #[test]
+    fn split_sampler_paths_match_single_closure_paths() {
+        let device = Device::Cpu;
+        let x = Tensor::from_vec(
+            vec![0.25_f32, -1.5, 0.75, 2.0, -0.5, 1.25],
+            (2, 3),
+            &device,
+        )
+        .expect("x");
+        let pos_cond = Tensor::from_vec(vec![2.0_f32], (1, 1), &device).expect("pos_cond");
+        let neg_cond = Tensor::from_vec(vec![-3.0_f32], (1, 1), &device).expect("neg_cond");
+        let params = Trellis2SamplerParams {
+            steps: 4,
+            guidance_strength: 7.5,
+            guidance_rescale: 0.5,
+            guidance_interval: [0.0, 1.0],
+            rescale_t: 3.0,
+            ..Trellis2SamplerParams::default()
+        };
+
+        let model_tag = |cond: &Tensor| -> CandleResult<f32> {
+            cond.flatten_all()?.to_vec1::<f32>().map(|values| values[0])
+        };
+        let apply_pos = |x: &Tensor, t: f32, c: &Tensor| -> CandleResult<Tensor> {
+            x.broadcast_mul(c)?.affine(1.0 + t as f64 * 0.01, 0.5)
+        };
+        let apply_neg = |x: &Tensor, t: f32, c: &Tensor| -> CandleResult<Tensor> {
+            x.broadcast_mul(c)?.affine(0.5 - t as f64 * 0.02, -0.25)
+        };
+        let reference_model = |x: &Tensor, t: f32, c: &Tensor| -> CandleResult<Tensor> {
+            if model_tag(c)? > 0.0 {
+                apply_pos(x, t, c)
+            } else {
+                apply_neg(x, t, c)
+            }
+        };
+        let pos_model = |x: &Tensor, t: f32, c: &Tensor| -> CandleResult<Tensor> {
+            assert_eq!(model_tag(c)?, 2.0);
+            apply_pos(x, t, c)
+        };
+        let neg_model = |x: &Tensor, t: f32, c: &Tensor| -> CandleResult<Tensor> {
+            assert_eq!(model_tag(c)?, -3.0);
+            apply_neg(x, t, c)
+        };
+
+        let guided_ref = guided_velocity(
+            &reference_model,
+            &x,
+            0.75,
+            &pos_cond,
+            &neg_cond,
+            &params,
+        )
+        .expect("guided ref");
+        let guided_split = guided_velocity_split(
+            &pos_model,
+            &neg_model,
+            &x,
+            0.75,
+            &pos_cond,
+            &neg_cond,
+            &params,
+        )
+        .expect("guided split");
+        assert_eq!(tensor_values(&guided_ref), tensor_values(&guided_split));
+
+        let dense_ref = sample_dense(
+            &reference_model,
+            &x,
+            &pos_cond,
+            &neg_cond,
+            &params,
+        )
+        .expect("dense ref");
+        let dense_split = sample_dense_split(
+            &pos_model,
+            &neg_model,
+            &x,
+            &pos_cond,
+            &neg_cond,
+            &params,
+        )
+        .expect("dense split");
+        assert_eq!(tensor_values(&dense_ref.0), tensor_values(&dense_split.0));
+        assert_eq!(dense_ref.1.t_pairs, dense_split.1.t_pairs);
+        assert_eq!(dense_ref.1.x_t_steps.len(), dense_split.1.x_t_steps.len());
+        for (a, b) in dense_ref
+            .1
+            .pred_x0_steps
+            .iter()
+            .zip(dense_split.1.pred_x0_steps.iter())
+        {
+            assert_eq!(tensor_values(a), tensor_values(b));
+        }
+
+        let coords = vec![[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 1]];
+        let sparse_ref = sample_sparse(
+            &|x: &Tensor, t: f32, c: &Tensor, _cs: &[[i32; 3]]| reference_model(x, t, c),
+            &coords,
+            &x,
+            &pos_cond,
+            &neg_cond,
+            &params,
+        )
+        .expect("sparse ref");
+        let sparse_split = sample_sparse_split(
+            &|x: &Tensor, t: f32, c: &Tensor, _cs: &[[i32; 3]]| pos_model(x, t, c),
+            &|x: &Tensor, t: f32, c: &Tensor, _cs: &[[i32; 3]]| neg_model(x, t, c),
+            &coords,
+            &x,
+            &pos_cond,
+            &neg_cond,
+            &params,
+        )
+        .expect("sparse split");
+        assert_eq!(tensor_values(&sparse_ref.0), tensor_values(&sparse_split.0));
+        assert_eq!(sparse_ref.1.t_pairs, sparse_split.1.t_pairs);
+    }
 }

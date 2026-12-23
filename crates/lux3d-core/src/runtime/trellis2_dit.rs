@@ -247,6 +247,28 @@ impl Trellis2SsDit {
         t_model: f32,
         cond: &Tensor,
     ) -> CandleResult<Tensor> {
+        self.forward_tokens_mode(tokens, t_model, cond, false)
+    }
+
+    /// Token-level explicit negative path for an all-zero conditioning
+    /// context (`neg_cond = zeros_like(cond)`); see
+    /// [`Trellis2DenseBlock::forward_zero_context`].
+    pub fn forward_tokens_zero_context(
+        &self,
+        tokens: &Tensor,
+        t_model: f32,
+        zero_cond: &Tensor,
+    ) -> CandleResult<Tensor> {
+        self.forward_tokens_mode(tokens, t_model, zero_cond, true)
+    }
+
+    fn forward_tokens_mode(
+        &self,
+        tokens: &Tensor,
+        t_model: f32,
+        cond: &Tensor,
+        zero_context: bool,
+    ) -> CandleResult<Tensor> {
         let (_batch, token_count, channels) = tokens.dims3()?;
         if channels != self.config.in_channels {
             candle_core::bail!(
@@ -277,7 +299,11 @@ impl Trellis2SsDit {
         let t_emb = cast_like(&t_emb, hidden.dtype())?;
         let mut xs = hidden;
         for block in &self.blocks {
-            xs = block.forward(&xs, &t_emb, &cond, &self.rope_cos, &self.rope_sin)?;
+            xs = if zero_context {
+                block.forward_zero_context(&xs, &t_emb, &cond, &self.rope_cos, &self.rope_sin)?
+            } else {
+                block.forward(&xs, &t_emb, &cond, &self.rope_cos, &self.rope_sin)?
+            };
         }
         // Final non-affine F.layer_norm with eps 1e-5 (reference default),
         // then the output projection back to latent channels.
@@ -290,6 +316,27 @@ impl Trellis2SsDit {
     /// Full model forward: `x: [B, 8, 16, 16, 16]`, `t_model = 1000 * t`,
     /// `cond: [B, Lkv, 1024]` -> predicted velocity `[B, 8, 16, 16, 16]`.
     pub fn forward(&self, x: &Tensor, t_model: f32, cond: &Tensor) -> CandleResult<Tensor> {
+        self.forward_5d_mode(x, t_model, cond, false)
+    }
+
+    /// Explicit negative path for an all-zero conditioning context; same
+    /// shape/validation contract as [`Self::forward`].
+    pub fn forward_zero_context(
+        &self,
+        x: &Tensor,
+        t_model: f32,
+        zero_cond: &Tensor,
+    ) -> CandleResult<Tensor> {
+        self.forward_5d_mode(x, t_model, zero_cond, true)
+    }
+
+    fn forward_5d_mode(
+        &self,
+        x: &Tensor,
+        t_model: f32,
+        cond: &Tensor,
+        zero_context: bool,
+    ) -> CandleResult<Tensor> {
         let (batch, channels, rx, ry, rz) = x.dims5()?;
         let resolution = self.config.resolution;
         if channels != self.config.in_channels
@@ -317,7 +364,11 @@ impl Trellis2SsDit {
             .reshape((batch, channels, self.config.token_count()))?
             .transpose(1, 2)?
             .contiguous()?;
-        let out = self.forward_tokens(&tokens, t_model, cond)?;
+        let out = if zero_context {
+            self.forward_tokens_zero_context(&tokens, t_model, cond)?
+        } else {
+            self.forward_tokens(&tokens, t_model, cond)?
+        };
         out.transpose(1, 2)?.contiguous()?.reshape((
             batch,
             self.config.out_channels,
@@ -567,14 +618,13 @@ impl Trellis2SlatDit {
         &self.config
     }
 
-    /// Validate token features/coords and build the RoPE tables from the
-    /// token coords in row order (`coords[:, 1:]` of the reference
-    /// SparseTensor, batch dim dropped).
-    fn prepare(
+    /// Validate `feats` against the stage channel/row contract and flatten
+    /// the bounds-checked `coords` in row order for RoPE table construction.
+    fn validate_features_and_flat_coords(
         &self,
         feats: &Tensor,
         coords: &[[i32; 3]],
-    ) -> CandleResult<(Tensor, Tensor, Tensor)> {
+    ) -> CandleResult<Vec<i64>> {
         let (rows, channels) = feats.dims2()?;
         if channels != self.config.in_channels {
             candle_core::bail!(
@@ -588,8 +638,13 @@ impl Trellis2SlatDit {
                 coords.len()
             );
         }
+        self.flatten_coords(coords)
+    }
+
+    /// Bounds-check `coords` against the configured grid and flatten `[L, 3]`.
+    fn flatten_coords(&self, coords: &[[i32; 3]]) -> CandleResult<Vec<i64>> {
         let resolution = self.config.resolution as i32;
-        let mut flat = Vec::with_capacity(rows * 3);
+        let mut flat = Vec::with_capacity(coords.len() * 3);
         for coord in coords {
             for value in coord {
                 if *value < 0 || *value >= resolution {
@@ -601,8 +656,37 @@ impl Trellis2SlatDit {
                 flat.push(*value as i64);
             }
         }
+        Ok(flat)
+    }
+
+    /// Validate token features/coords and build the RoPE tables from the
+    /// token coords in row order (`coords[:, 1:]` of the reference
+    /// SparseTensor, batch dim dropped).
+    fn prepare(
+        &self,
+        feats: &Tensor,
+        coords: &[[i32; 3]],
+    ) -> CandleResult<(Tensor, Tensor, Tensor)> {
+        let flat = self.validate_features_and_flat_coords(feats, coords)?;
         let (cos, sin) = self.rope.cos_sin(&flat, feats.device())?;
         Ok((feats.clone(), cos, sin))
+    }
+
+    /// Build the 3D RoPE tables once for the fixed stage coordinates in the
+    /// stage compute dtype. Reuse the pair for every Euler/CFG forward pass
+    /// through [`Self::forward_with_rope_tables`]; the tables are dropped
+    /// with the stage.
+    pub(crate) fn prepare_rope_tables(
+        &self,
+        coords: &[[i32; 3]],
+        device: &candle_core::Device,
+    ) -> CandleResult<(Tensor, Tensor)> {
+        let flat = self.flatten_coords(coords)?;
+        let (cos, sin) = self.rope.cos_sin(&flat, device)?;
+        Ok((
+            cast_like(&cos, self.compute_dtype)?,
+            cast_like(&sin, self.compute_dtype)?,
+        ))
     }
 
     /// Token-level forward: `feats: [N, in_channels]` on `coords` ->
@@ -623,9 +707,106 @@ impl Trellis2SlatDit {
             );
         }
         let (feats, cos, sin) = self.prepare(feats, coords)?;
-        let feats = cast_like(&feats, self.compute_dtype)?;
-        let cos = cast_like(&cos, self.compute_dtype)?;
-        let sin = cast_like(&sin, self.compute_dtype)?;
+        self.forward_prepared(&feats, &cos, &sin, t_model, cond, false)
+    }
+
+    /// Explicit negative path for an all-zero conditioning context; same
+    /// contract as [`Self::forward`] with
+    /// [`Trellis2DenseBlock::forward_zero_context`].
+    pub fn forward_zero_context(
+        &self,
+        feats: &Tensor,
+        coords: &[[i32; 3]],
+        t_model: f32,
+        zero_cond: &Tensor,
+    ) -> CandleResult<Tensor> {
+        let (_cond_batch, _cond_tokens, cond_channels) = zero_cond.dims3()?;
+        if cond_channels != self.config.cond_channels {
+            candle_core::bail!(
+                "SLAT DiT cond must have {} channels, got {cond_channels}",
+                self.config.cond_channels
+            );
+        }
+        let (feats, cos, sin) = self.prepare(feats, coords)?;
+        self.forward_prepared(&feats, &cos, &sin, t_model, zero_cond, true)
+    }
+
+    /// Same as [`Self::forward`] with the stage RoPE tables built once by
+    /// [`Self::prepare_rope_tables`] and valid for the fixed `coords` row set.
+    pub(crate) fn forward_with_rope_tables(
+        &self,
+        feats: &Tensor,
+        rope_cos: &Tensor,
+        rope_sin: &Tensor,
+        t_model: f32,
+        cond: &Tensor,
+    ) -> CandleResult<Tensor> {
+        self.forward_with_rope_tables_mode(
+            feats, rope_cos, rope_sin, t_model, cond, false,
+        )
+    }
+
+    /// Explicit negative counterpart of [`Self::forward_with_rope_tables`]
+    /// for an all-zero conditioning context.
+    pub(crate) fn forward_with_rope_tables_zero_context(
+        &self,
+        feats: &Tensor,
+        rope_cos: &Tensor,
+        rope_sin: &Tensor,
+        t_model: f32,
+        zero_cond: &Tensor,
+    ) -> CandleResult<Tensor> {
+        self.forward_with_rope_tables_mode(
+            feats, rope_cos, rope_sin, t_model, zero_cond, true,
+        )
+    }
+
+    fn forward_with_rope_tables_mode(
+        &self,
+        feats: &Tensor,
+        rope_cos: &Tensor,
+        rope_sin: &Tensor,
+        t_model: f32,
+        cond: &Tensor,
+        zero_context: bool,
+    ) -> CandleResult<Tensor> {
+        let (rows, channels) = feats.dims2()?;
+        if channels != self.config.in_channels {
+            candle_core::bail!(
+                "SLAT DiT expects {} token channels, got {channels}",
+                self.config.in_channels
+            );
+        }
+        let half = self.config.head_dim() / 2;
+        if rope_cos.dims() != &[rows, half] || rope_sin.dims() != &[rows, half] {
+            candle_core::bail!(
+                "SLAT RoPE tables must be [{rows}, {half}], got cos {:?} sin {:?}",
+                rope_cos.dims(),
+                rope_sin.dims()
+            );
+        }
+        self.forward_prepared(feats, rope_cos, rope_sin, t_model, cond, zero_context)
+    }
+
+    fn forward_prepared(
+        &self,
+        feats: &Tensor,
+        cos: &Tensor,
+        sin: &Tensor,
+        t_model: f32,
+        cond: &Tensor,
+        zero_context: bool,
+    ) -> CandleResult<Tensor> {
+        let (_cond_batch, _cond_tokens, cond_channels) = cond.dims3()?;
+        if cond_channels != self.config.cond_channels {
+            candle_core::bail!(
+                "SLAT DiT cond must have {} channels, got {cond_channels}",
+                self.config.cond_channels
+            );
+        }
+        let feats = cast_like(feats, self.compute_dtype)?;
+        let cos = cast_like(cos, self.compute_dtype)?;
+        let sin = cast_like(sin, self.compute_dtype)?;
         let cond = cast_like(cond, self.compute_dtype)?;
         let xs = self.input_layer.forward(&feats)?.unsqueeze(0)?; // [1, N, C]
         let t_emb = self
@@ -634,7 +815,11 @@ impl Trellis2SlatDit {
         let t_emb = cast_like(&t_emb, xs.dtype())?;
         let mut xs = xs;
         for block in &self.blocks {
-            xs = block.forward(&xs, &t_emb, &cond, &cos, &sin)?;
+            xs = if zero_context {
+                block.forward_zero_context(&xs, &t_emb, &cond, &cos, &sin)?
+            } else {
+                block.forward(&xs, &t_emb, &cond, &cos, &sin)?
+            };
         }
         // Final non-affine F.layer_norm with eps 1e-5 (reference default),
         // then the output projection back to latent channels.

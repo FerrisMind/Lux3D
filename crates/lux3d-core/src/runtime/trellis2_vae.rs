@@ -42,13 +42,13 @@
 //! themselves — no `to_subdiv` weights exist in the `tex_dec.` checkpoint
 //! (284 stage tensors = 292 - 4 x 2). See [`super::trellis2_tex`].
 
-use candle_core::{DType, Result as CandleResult, Tensor};
+use candle_core::{DType, Device, Result as CandleResult, Tensor};
 
 use super::nn_blocks::{linear, Linear};
 use super::trellis2_blocks::layer_norm_no_affine;
 use super::trellis2_mesh::{flexible_dual_grid_to_mesh, DualGridFields, DualGridMesh};
 use super::trellis2_sparse::{
-    channel_to_spatial_pair, repeat_channels, SparseConv3d, SparseConvIndices,
+    add_repeated_channels, channel_to_spatial_pair, SparseConv3d, SparseConvIndices,
 };
 use crate::weights::VarBuilder;
 
@@ -169,6 +169,13 @@ impl Trellis2ShapeVaeConfig {
 /// native F16 dense math (CUDA, Vulkan with `shaderFloat16`, WGPU with
 /// `SHADER_F16`); keep the F32 torso on CPU and as the fallback.
 pub(crate) fn preferred_vae_torso_dtype(device: &candle_core::Device) -> DType {
+    if let Ok(raw) = std::env::var("LUX3D_TRELLIS2_VAE_TORSO") {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "f16" | "16" => return DType::F16,
+            "f32" | "32" => return DType::F32,
+            _ => {}
+        }
+    }
     if super::nn_blocks::device_prefers_f16_compute(device) {
         DType::F16
     } else {
@@ -180,6 +187,127 @@ pub(crate) fn preferred_vae_torso_dtype(device: &candle_core::Device) -> DType {
 /// is 64 MiB in F32 / 32 MiB in F16 per tensor.
 const VAE_ROW_CHUNK_ELEMS: usize = 1 << 24;
 const VAE_NORM_CHUNK_ELEMS: usize = 1 << 25;
+
+/// Only CUDA/Vulkan use the preallocated `slice_set` (copy2d) output writer;
+/// CPU/WGPU keep the existing chunk-vector + `Tensor::cat` materialization.
+fn vae_supports_slice_set(device: &Device) -> bool {
+    matches!(device, Device::Cuda(_) | Device::Vulkan(_))
+}
+
+/// Materialize `[rows, cols]` row chunks from `chunk_fn(start, len)`.
+///
+/// A single chunk (`rows <= chunk_rows`) is returned directly with no extra
+/// full-size allocation or copy. For multiple chunks on CUDA/Vulkan the
+/// contiguous output is allocated once and every chunk is written in place
+/// with `Tensor::slice_set`, avoiding the duplicate output peak of collecting
+/// chunks and `Tensor::cat`. CPU/WGPU keep the existing chunk-vector +
+/// `Tensor::cat` path.
+fn materialize_row_chunks<F>(
+    rows: usize,
+    cols: usize,
+    chunk_rows: usize,
+    dtype: DType,
+    device: &Device,
+    mut chunk_fn: F,
+) -> CandleResult<Tensor>
+where
+    F: FnMut(usize, usize) -> CandleResult<Tensor>,
+{
+    let chunk_rows = chunk_rows.max(1);
+    if rows <= chunk_rows {
+        return chunk_fn(0, rows);
+    }
+    if vae_supports_slice_set(device) {
+        // SAFETY: the loop below writes every row chunk into `out` before
+        // returning it; on error the tensor is dropped unread.
+        let out = unsafe { Tensor::empty((rows, cols), dtype, device)? };
+        let mut start = 0usize;
+        while start < rows {
+            let len = (rows - start).min(chunk_rows);
+            let chunk = chunk_fn(start, len)?;
+            // `slice_set` preconditions: contiguous destination and chunk,
+            // identical dtype/device/rank, and matching shapes on every dim
+            // except the sliced row dim with `start + len <= rows`.
+            if !out.is_contiguous() || !chunk.is_contiguous() {
+                candle_core::bail!("row chunk slice_set requires contiguous dst and chunk");
+            }
+            if chunk.dims() != &[len, cols][..]
+                || chunk.dtype() != dtype
+                || chunk.device().location() != device.location()
+                || start + len > rows
+            {
+                candle_core::bail!(
+                    "row chunk slice_set mismatch: dst [{rows}, {cols}] dtype {dtype:?}, chunk {:?} dtype {:?} at row offset {start}",
+                    chunk.dims(),
+                    chunk.dtype()
+                );
+            }
+            out.slice_set(&chunk, 0, start)?;
+            start += len;
+        }
+        Ok(out)
+    } else {
+        let mut chunks = Vec::with_capacity(rows.div_ceil(chunk_rows));
+        let mut start = 0usize;
+        while start < rows {
+            let len = (rows - start).min(chunk_rows);
+            chunks.push(chunk_fn(start, len)?);
+            start += len;
+        }
+        let refs: Vec<&Tensor> = chunks.iter().collect();
+        Tensor::cat(&refs, 0)
+    }
+}
+
+/// Vulkan F32 GEMM tiles 64 output rows per Y workgroup and dispatches
+/// `ceil(rows / 64)` Y groups. On NVIDIA's Vulkan driver a count above
+/// `maxComputeWorkGroupCount.y` (65535) wraps modulo 65536 (RTX 3060:
+/// `129236 -> 63700`, leaving rows `>= 63700 * 64 = 4_076_800` unwritten),
+/// which silently corrupted the 1536 texture/shape decoder tail. The 1024
+/// decoder (3,885,289 rows) stays below the limit and keeps its single launch;
+/// above 4M rows the final norm + output projection run in row chunks.
+const VAE_VULKAN_FINAL_DIRECT_MAX_ROWS: usize = 4_000_000;
+const VAE_VULKAN_FINAL_CHUNK_ROWS: usize = 1 << 17;
+
+/// Final non-affine LayerNorm (eps 1e-5) followed by the F32 `output_layer`,
+/// row-chunked on Vulkan for outputs above the safe single-dispatch row count.
+/// Both ops are row-local, so each chunk is bit-identical to the single-pass
+/// path while avoiding the driver's wrapped Y dispatch.
+fn final_output_layer_forward(h_final: Tensor, output_layer: &Linear) -> CandleResult<Tensor> {
+    if matches!(h_final.device(), Device::Vulkan(_))
+        && h_final.rank() == 2
+        && h_final.dtype() == DType::F32
+        && output_layer.dtype() == DType::F32
+    {
+        let (rows, _cols) = h_final.dims2()?;
+        if rows > VAE_VULKAN_FINAL_DIRECT_MAX_ROWS {
+            let out_dim = output_layer.out_dim();
+            let device = h_final.device().clone();
+            let feats = materialize_row_chunks(
+                rows,
+                out_dim,
+                VAE_VULKAN_FINAL_CHUNK_ROWS,
+                DType::F32,
+                &device,
+                |start, len| {
+                    let h_chunk = h_final.narrow(0, start, len)?;
+                    let normed = layer_norm_no_affine(&h_chunk, 1e-5)?;
+                    drop(h_chunk);
+                    let projected = output_layer.forward(&normed)?;
+                    drop(normed);
+                    Ok(projected)
+                },
+            )?;
+            drop(h_final);
+            return Ok(feats);
+        }
+    }
+    let normed = layer_norm_no_affine(&h_final, 1e-5)?;
+    drop(h_final);
+    let feats = output_layer.forward(&normed)?;
+    drop(normed);
+    Ok(feats)
+}
 
 /// Affine LayerNorm over the channel dim of `[N, C]` (`LayerNorm32` on sparse
 /// features, biased variance, per-channel weight/bias). Shared with the shape
@@ -206,31 +334,29 @@ pub(crate) fn channel_layer_norm_affine(
         bias.to_dtype(DType::F32)?
     };
     let norm_chunk = |x: &Tensor| -> CandleResult<Tensor> {
-        let x_f32 = if dtype == DType::F32 {
+        let x_f32_raw = if dtype == DType::F32 {
             x.clone()
         } else {
             x.to_dtype(DType::F32)?
         };
-        let x_f32 = x_f32.contiguous()?;
+        let x_f32 = x_f32_raw.contiguous()?;
+        drop(x_f32_raw);
         let out = candle_nn::ops::layer_norm(&x_f32, &weight_f32, &bias_f32, eps as f32)?;
+        drop(x_f32);
         if dtype == DType::F32 {
             Ok(out)
         } else {
-            out.to_dtype(dtype)
+            let cast = out.to_dtype(dtype)?;
+            drop(out);
+            Ok(cast)
         }
     };
     if xs.rank() == 2 && xs.elem_count() > VAE_NORM_CHUNK_ELEMS {
         let (rows, cols) = xs.dims2()?;
         let chunk_rows = (VAE_NORM_CHUNK_ELEMS / cols.max(1)).max(1);
-        let mut chunks = Vec::with_capacity(rows.div_ceil(chunk_rows));
-        let mut start = 0usize;
-        while start < rows {
-            let len = (rows - start).min(chunk_rows);
-            chunks.push(norm_chunk(&xs.narrow(0, start, len)?)?);
-            start += len;
-        }
-        let refs: Vec<&Tensor> = chunks.iter().collect();
-        return Tensor::cat(&refs, 0);
+        return materialize_row_chunks(rows, cols, chunk_rows, dtype, xs.device(), |start, len| {
+            norm_chunk(&xs.narrow(0, start, len)?)
+        });
     }
     norm_chunk(xs)
 }
@@ -270,10 +396,12 @@ impl ConvNeXtBlock {
         feats: &Tensor,
         indices: &SparseConvIndices,
     ) -> CandleResult<Tensor> {
-        let h = self.conv.forward_with_indices(feats, indices)?;
-        let h = channel_layer_norm_affine(&h, &self.norm_weight, &self.norm_bias, 1e-6)?;
-        let h = self.mlp_forward_rows(&h)?;
-        h.add(feats)
+        let conv = self.conv.forward_with_indices(feats, indices)?;
+        let normed = channel_layer_norm_affine(&conv, &self.norm_weight, &self.norm_bias, 1e-6)?;
+        drop(conv);
+        let mlp_out = self.mlp_forward_rows(&normed)?;
+        drop(normed);
+        mlp_out.add(feats)
     }
 
     /// MLP with the hidden `[N, 4C]` tensor processed in row chunks so its
@@ -290,21 +418,23 @@ impl ConvNeXtBlock {
         if chunk_rows >= rows {
             return self.mlp_forward_chunk(h);
         }
-        let mut chunks = Vec::with_capacity(rows.div_ceil(chunk_rows));
-        let mut start = 0usize;
-        while start < rows {
-            let len = (rows - start).min(chunk_rows);
-            chunks.push(self.mlp_forward_chunk(&h.narrow(0, start, len)?)?);
-            start += len;
-        }
-        let refs: Vec<&Tensor> = chunks.iter().collect();
-        Tensor::cat(&refs, 0)
+        materialize_row_chunks(
+            rows,
+            _channels,
+            chunk_rows,
+            h.dtype(),
+            h.device(),
+            |start, len| self.mlp_forward_chunk(&h.narrow(0, start, len)?),
+        )
     }
 
     fn mlp_forward_chunk(&self, h: &Tensor) -> CandleResult<Tensor> {
-        let h = self.mlp0.forward(h)?;
-        let h = h.silu()?;
-        self.mlp2.forward(&h)
+        let projected = self.mlp0.forward(h)?;
+        let activated = projected.silu()?;
+        drop(projected);
+        let out = self.mlp2.forward(&activated)?;
+        drop(activated);
+        Ok(out)
     }
 }
 
@@ -358,7 +488,7 @@ impl C2SResBlock {
         coords: &[[i32; 3]],
         feats: &Tensor,
         subdiv_logits: &Tensor,
-        parent_indices: &SparseConvIndices,
+        parent_indices: SparseConvIndices,
     ) -> CandleResult<(Vec<[i32; 3]>, Tensor)> {
         let rows = feats.dim(0)?;
         if rows != coords.len() {
@@ -368,19 +498,42 @@ impl C2SResBlock {
             );
         }
         // h = silu(norm1(x)) -> conv1 (on the parent coords) -> C2S.
-        let h = channel_layer_norm_affine(feats, &self.norm1_weight, &self.norm1_bias, 1e-6)?;
-        let h = h.silu()?;
-        let h = self.conv1.forward_with_indices(&h, parent_indices)?; // [N, out*8]
-        let (h_c2s, x_c2s) = channel_to_spatial_pair(coords, &h, feats, subdiv_logits)?;
+        let normed = channel_layer_norm_affine(feats, &self.norm1_weight, &self.norm1_bias, 1e-6)?;
+        let pre_conv1 = normed.silu()?;
+        drop(normed);
+        let conv1_out = self
+            .conv1
+            .forward_with_indices(&pre_conv1, &parent_indices)?; // [N, out*8]
+        drop(pre_conv1);
+        // Parent index tables are only used by `conv1`; drop them before the
+        // child feature/coordinate buffers and child index tables exist.
+        drop(parent_indices);
+        let (h_c2s, x_c2s) = channel_to_spatial_pair(coords, &conv1_out, feats, subdiv_logits)?;
+        drop(conv1_out);
+        // Keep only the selected skip features from the residual branch; its
+        // duplicate coords/sub_binary are unused.
+        let skip_feats = x_c2s.feats;
+        drop(x_c2s.coords);
+        drop(x_c2s.sub_binary);
+        let h_feats = h_c2s.feats;
+        let child_coords = h_c2s.coords;
+        drop(h_c2s.sub_binary);
         // h = silu(norm2(h)) (non-affine) -> conv2.
-        let h = layer_norm_no_affine(&h_c2s.feats, 1e-6)?.silu()?;
-        let child_indices = SparseConvIndices::new(&h_c2s.coords, h.device())?;
-        let h = self.conv2.forward_with_indices(&h, &child_indices)?; // [M, out]
-                                                                      // skip = repeat_interleave(C2S(x), out // (channels // 8)).
+        let normed = layer_norm_no_affine(&h_feats, 1e-6)?;
+        let pre_conv2 = normed.silu()?;
+        drop(normed);
+        drop(h_feats);
+        let child_indices = SparseConvIndices::new(&child_coords, pre_conv2.device())?;
+        let conv2_out = self
+            .conv2
+            .forward_with_indices(&pre_conv2, &child_indices)?; // [M, out]
+        drop(pre_conv2);
+        drop(child_indices);
+        // skip = repeat_interleave(C2S(x), out // (channels // 8)).
         let repeats = self.out_channels / (self.channels / 8);
-        let skip = repeat_channels(&x_c2s.feats, repeats)?;
-        let out = h.add(&skip)?;
-        Ok((h_c2s.coords, out))
+        let out = add_repeated_channels(&conv2_out, &skip_feats, repeats)?;
+        drop(skip_feats);
+        Ok((child_coords, out))
     }
 
     /// pred_subdiv path: predict the logits from `feats`, then run the
@@ -390,7 +543,7 @@ impl C2SResBlock {
         &self,
         coords: &[[i32; 3]],
         feats: &Tensor,
-        parent_indices: &SparseConvIndices,
+        parent_indices: SparseConvIndices,
     ) -> CandleResult<(Vec<[i32; 3]>, Tensor, Tensor)> {
         let subdiv_logits = match &self.to_subdiv {
             Some(to_subdiv) => to_subdiv.forward(feats)?,
@@ -413,7 +566,7 @@ impl C2SResBlock {
         coords: &[[i32; 3]],
         feats: &Tensor,
         guide_logits: &Tensor,
-        parent_indices: &SparseConvIndices,
+        parent_indices: SparseConvIndices,
     ) -> CandleResult<(Vec<[i32; 3]>, Tensor)> {
         self.forward_with_logits(coords, feats, guide_logits, parent_indices)
     }
@@ -423,6 +576,33 @@ impl C2SResBlock {
 enum VaeStageBlock {
     ConvNeXt(ConvNeXtBlock),
     C2S(C2SResBlock),
+}
+
+/// Consume the stage's parent `SparseConvIndices` for a C2S block.
+///
+/// The loader appends C2S last in every stage (it changes the coordinate set
+/// to children, so the parent gather tables cannot be reused by later blocks).
+/// Taking the tables by value lets the C2S block drop them right after
+/// `conv1`, before child feature/coordinate buffers and child tables exist.
+/// A layout with blocks after C2S is rejected explicitly instead of silently
+/// retaining duplicate parent/child tables.
+fn take_c2s_stage_indices(
+    stage_indices: &mut Option<SparseConvIndices>,
+    block_index: usize,
+    block_count: usize,
+) -> CandleResult<SparseConvIndices> {
+    if block_index + 1 != block_count {
+        candle_core::bail!(
+            "C2S block at stage position {block_index}/{block_count} is not the last block; \
+             parent SparseConvIndices cannot be reused after child coords are created"
+        );
+    }
+    match stage_indices.take() {
+        Some(indices) => Ok(indices),
+        None => candle_core::bail!(
+            "stage indices already consumed before C2S block {block_index}/{block_count}"
+        ),
+    }
 }
 
 /// One captured block output (parity-trace support).
@@ -628,7 +808,9 @@ impl Trellis2ShapeVaeDecoder {
         let mut h = if h0.dtype() == self.torso_dtype {
             h0
         } else {
-            h0.to_dtype(self.torso_dtype)?
+            let cast = h0.to_dtype(self.torso_dtype)?;
+            drop(h0);
+            cast
         };
         let mut coords = coords.to_vec();
         let profile = std::env::var_os("LUX3D_STAGE_TIME").is_some();
@@ -650,14 +832,21 @@ impl Trellis2ShapeVaeDecoder {
                 }
                 continue;
             }
-            let stage_indices = SparseConvIndices::new(&coords, h.device())?;
+            let mut stage_indices = Some(SparseConvIndices::new(&coords, h.device())?);
             for (block_index, block) in blocks.iter().enumerate() {
                 let block_mark = std::time::Instant::now();
                 let subdiv;
                 let kind;
                 match block {
                     VaeStageBlock::ConvNeXt(conv_next) => {
-                        h = conv_next.forward_with_indices(&h, &stage_indices)?;
+                        let indices = match stage_indices.as_ref() {
+                            Some(indices) => indices,
+                            None => candle_core::bail!(
+                                "ConvNeXt block {block_index} in stage {stage} follows a C2S block; \
+                                 parent SparseConvIndices were already consumed"
+                            ),
+                        };
+                        h = conv_next.forward_with_indices(&h, indices)?;
                         subdiv = None;
                         kind = "convnext";
                     }
@@ -668,13 +857,15 @@ impl Trellis2ShapeVaeDecoder {
                             guide_index += 1;
                             logits.clone()
                         });
+                        let parent_indices =
+                            take_c2s_stage_indices(&mut stage_indices, block_index, blocks.len())?;
                         match guided {
                             Some(logits) => {
                                 let (child_coords, child_feats) = c2s.forward_guided_with_indices(
                                     &coords,
                                     &h,
                                     &logits,
-                                    &stage_indices,
+                                    parent_indices,
                                 )?;
                                 subdiv_logits.push(logits.clone());
                                 coords = child_coords;
@@ -683,7 +874,7 @@ impl Trellis2ShapeVaeDecoder {
                             }
                             None => {
                                 let (child_coords, child_feats, sub) =
-                                    c2s.forward_with_indices(&coords, &h, &stage_indices)?;
+                                    c2s.forward_with_indices(&coords, &h, parent_indices)?;
                                 subdiv_logits.push(sub.clone());
                                 coords = child_coords;
                                 h = child_feats;
@@ -721,13 +912,14 @@ impl Trellis2ShapeVaeDecoder {
         }
         // Reference decoder casts back to the input dtype before the F32
         // final non-affine F.layer_norm (eps 1e-5) and output_layer.
-        let h = if h.dtype() == latent.dtype() {
+        let h_final = if h.dtype() == latent.dtype() {
             h
         } else {
-            h.to_dtype(latent.dtype())?
+            let cast = h.to_dtype(latent.dtype())?;
+            drop(h);
+            cast
         };
-        let normed = layer_norm_no_affine(&h, 1e-5)?;
-        let feats = self.output_layer.forward(&normed)?;
+        let feats = final_output_layer_forward(h_final, &self.output_layer)?;
         Ok(ShapeVaeDecodeOutput {
             coords,
             feats,
@@ -776,22 +968,33 @@ impl Trellis2ShapeVaeDecoder {
         let mut h = if h0.dtype() == self.torso_dtype {
             h0
         } else {
-            h0.to_dtype(self.torso_dtype)?
+            let cast = h0.to_dtype(self.torso_dtype)?;
+            drop(h0);
+            cast
         };
         let mut coords = coords.to_vec();
         for (stage, blocks) in self.stages.iter().enumerate() {
             if stage == upsample_times {
                 return Ok(coords);
             }
-            let stage_indices = SparseConvIndices::new(&coords, h.device())?;
-            for block in blocks {
+            let mut stage_indices = Some(SparseConvIndices::new(&coords, h.device())?);
+            for (block_index, block) in blocks.iter().enumerate() {
                 match block {
                     VaeStageBlock::ConvNeXt(conv_next) => {
-                        h = conv_next.forward_with_indices(&h, &stage_indices)?;
+                        let indices = match stage_indices.as_ref() {
+                            Some(indices) => indices,
+                            None => candle_core::bail!(
+                                "ConvNeXt block {block_index} in stage {stage} follows a C2S block; \
+                                 parent SparseConvIndices were already consumed"
+                            ),
+                        };
+                        h = conv_next.forward_with_indices(&h, indices)?;
                     }
                     VaeStageBlock::C2S(c2s) => {
+                        let parent_indices =
+                            take_c2s_stage_indices(&mut stage_indices, block_index, blocks.len())?;
                         let (child_coords, child_feats, _subdiv) =
-                            c2s.forward_with_indices(&coords, &h, &stage_indices)?;
+                            c2s.forward_with_indices(&coords, &h, parent_indices)?;
                         coords = child_coords;
                         h = child_feats;
                     }

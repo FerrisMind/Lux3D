@@ -146,8 +146,9 @@ pub use trellis2_mesh::{
     flexible_dual_grid_to_mesh_auto_split, softplus_stable,
 };
 pub use trellis2_sampler::{
-    Trellis2SampleTrace, Trellis2SamplerParams, guided_velocity, pred_to_xstart, sample_dense,
-    sample_sparse, ss_t_schedule, v_to_xstart_eps, xstart_to_pred,
+    Trellis2SampleTrace, Trellis2SamplerParams, guided_velocity, guided_velocity_split,
+    pred_to_xstart, sample_dense, sample_dense_split, sample_sparse, sample_sparse_split,
+    ss_t_schedule, v_to_xstart_eps, xstart_to_pred,
 };
 pub use trellis2_shape_enc::{
     Trellis2ShapeEncoder, Trellis2ShapeEncoderConfig, Trellis2ShapeSlat, concat_dual_grid_input,

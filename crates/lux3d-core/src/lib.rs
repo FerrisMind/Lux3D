@@ -87,3 +87,23 @@ pub fn enable_reduced_precision_gemm_opt_ins() {
         }
     }
 }
+
+/// Default Vulkan memory-pool budgets that keep TRELLIS.2 within 8 GiB cards.
+///
+/// Measured on RX570 RX 570 8GB Vulkan synthetic shape_dit_1024 probe:
+/// slack256 + deferred128 with the default 512 MiB pool reduced peak from
+/// ~6603 to ~5299 MiB process dedicated, forward ~91.5s (vs 99.173s default).
+/// Explicit user environment overrides always win. Must be called before
+/// [`candle_core::Device::new_vulkan`].
+pub fn enable_trellis2_vulkan_memory_budget() {
+    for (key, value) in [
+        ("CANDLE_VK_POOL_MAX_PINNED_SLACK_BYTES", "268435456"),
+        ("CANDLE_VK_DEFERRED_MAX_BYTES", "134217728"),
+    ] {
+        if std::env::var_os(key).is_none() {
+            // SAFETY: called before any threads are spawned and before any
+            // other thread reads the environment; no concurrent access.
+            unsafe { std::env::set_var(key, value) };
+        }
+    }
+}

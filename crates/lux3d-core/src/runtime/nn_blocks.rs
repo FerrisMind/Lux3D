@@ -48,8 +48,8 @@ fn f16_block_env_override() -> Option<bool> {
 
 /// True when F16 dense weights should run the surrounding block math in F16.
 ///
-/// CUDA always supports F16 math. Vulkan consults the physical device's
-/// `shaderFloat16`; WGPU consults the adapter's `SHADER_F16` feature (queried
+/// CUDA always supports F16 math. Vulkan requires native F16 matmul kernels
+/// (`native_f16_matmul_supported`); WGPU consults the adapter's `SHADER_F16` feature (queried
 /// via a throwaway `wgpu::Instance`, since candle's `WgpuDevice` does not
 /// expose its feature set). CPU/unknown devices return false, selecting F16
 /// weight storage with F32 block math: `load_linear` then wraps dense F16
@@ -66,7 +66,11 @@ pub(crate) fn device_prefers_f16_compute(device: &Device) -> bool {
     }
     #[cfg(feature = "vulkan")]
     if let Device::Vulkan(vulkan) = device {
-        return vulkan.shader_float16_supported();
+        // Some GCN cards (e.g. Polaris RX570) expose only the vendor
+        // extension VK_AMD_gpu_shader_half_float: `shaderFloat16` looks
+        // emulated with slower F16 block math than the F32 fallback, so gate
+        // automatic F16 compute on native F16 matmul support.
+        return vulkan.native_f16_matmul_supported();
     }
     #[cfg(feature = "wgpu")]
     if let Device::Wgpu(wgpu) = device {
@@ -254,13 +258,16 @@ impl Linear {
             LinearInner::Dense(l) => l.forward(xs),
             LinearInner::DenseF16(l) => {
                 let out_dtype = xs.dtype();
-                let xs = xs.contiguous()?;
-                let xs = if out_dtype == DType::F16 {
-                    xs
+                let xs_f16 = if out_dtype == DType::F16 {
+                    xs.contiguous()?
                 } else {
-                    xs.to_dtype(DType::F16)?
+                    let xs = xs.contiguous()?;
+                    let converted = xs.to_dtype(DType::F16)?;
+                    drop(xs);
+                    converted
                 };
-                let ys = l.forward(&xs)?;
+                let ys = l.forward(&xs_f16)?;
+                drop(xs_f16);
                 if out_dtype == DType::F16 {
                     Ok(ys)
                 } else {
@@ -309,6 +316,69 @@ impl Linear {
                 }
             }
         }
+    }
+
+    /// Split a [`LinearInner::DenseF16`] projection's output columns into
+    /// `parts` contiguous slices and run each slice as its own GEMM, so a
+    /// fused projection (e.g. `to_qkv`) does not need one `rows * out_dim`
+    /// output allocation at once. Weights are `narrow` views of the existing
+    /// F16 storage (no copy/re-upload) and the caller activation is cast to
+    /// F16 once; each part's math and output dtype match [`Linear::forward`].
+    ///
+    /// Returns `Ok(None)` without doing work when the layer is not
+    /// `DenseF16`, the activation is not F32/F16, or `out_dim` does not
+    /// divide evenly by `parts`.
+    pub(crate) fn forward_split_out(
+        &self,
+        xs: &Tensor,
+        parts: usize,
+    ) -> CandleResult<Option<Vec<Tensor>>> {
+        let LinearInner::DenseF16(l) = &self.inner else {
+            return Ok(None);
+        };
+        let out_dtype = xs.dtype();
+        if out_dtype != DType::F32 && out_dtype != DType::F16 {
+            return Ok(None);
+        }
+        let weight = l.weight();
+        let out_dim = weight.dim(0)?;
+        if parts == 0 || out_dim == 0 || out_dim % parts != 0 {
+            return Ok(None);
+        }
+        let rows = out_dim / parts;
+        let xs_f16 = if out_dtype == DType::F16 {
+            xs.contiguous()?
+        } else {
+            let xs = xs.contiguous()?;
+            let converted = xs.to_dtype(DType::F16)?;
+            drop(xs);
+            converted
+        };
+        let bias = l.bias();
+        // Collect the F16 matmul results first, then release the shared F16
+        // activation before the F32 restores, keeping the transient peak at
+        // the three final F32 parts instead of part outputs + activation.
+        let mut half_outputs = Vec::with_capacity(parts);
+        for part in 0..parts {
+            let start = part * rows;
+            let weight_slice = weight.narrow(0, start, rows)?;
+            let bias_slice = bias
+                .map(|bias| bias.narrow(0, start, rows))
+                .transpose()?;
+            let layer = candle_nn::Linear::new(weight_slice, bias_slice);
+            half_outputs.push(layer.forward(&xs_f16)?);
+        }
+        drop(xs_f16);
+        if out_dtype == DType::F16 {
+            return Ok(Some(half_outputs));
+        }
+        let mut outputs = Vec::with_capacity(parts);
+        for ys in half_outputs {
+            let out = ys.to_dtype(out_dtype)?;
+            drop(ys);
+            outputs.push(out);
+        }
+        Ok(Some(outputs))
     }
 }
 

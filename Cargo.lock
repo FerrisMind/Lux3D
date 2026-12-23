@@ -513,7 +513,7 @@ checksum = "fc652a48c352aef3ea3aed32080501cf3ef6ed5da78602a020c991775b0aff04"
 [[package]]
 name = "candle-core"
 version = "0.1.0"
-source = "git+https://github.com/FerrisMind/candle?rev=3cc6736812fe39332eeb07bd5339a562a786ed79#3cc6736812fe39332eeb07bd5339a562a786ed79"
+source = "git+https://github.com/FerrisMind/candle?rev=0a1ff58fef2cbfe5602db2f3239abf949b925f42#0a1ff58fef2cbfe5602db2f3239abf949b925f42"
 dependencies = [
  "ash",
  "byteorder",
@@ -579,7 +579,7 @@ dependencies = [
 [[package]]
 name = "candle-kernels"
 version = "0.11.0"
-source = "git+https://github.com/FerrisMind/candle?rev=3cc6736812fe39332eeb07bd5339a562a786ed79#3cc6736812fe39332eeb07bd5339a562a786ed79"
+source = "git+https://github.com/FerrisMind/candle?rev=0a1ff58fef2cbfe5602db2f3239abf949b925f42#0a1ff58fef2cbfe5602db2f3239abf949b925f42"
 dependencies = [
  "cudaforge",
 ]
@@ -587,7 +587,7 @@ dependencies = [
 [[package]]
 name = "candle-metal-kernels"
 version = "0.11.0"
-source = "git+https://github.com/FerrisMind/candle?rev=3cc6736812fe39332eeb07bd5339a562a786ed79#3cc6736812fe39332eeb07bd5339a562a786ed79"
+source = "git+https://github.com/FerrisMind/candle?rev=0a1ff58fef2cbfe5602db2f3239abf949b925f42#0a1ff58fef2cbfe5602db2f3239abf949b925f42"
 dependencies = [
  "block2",
  "half",
@@ -602,7 +602,7 @@ dependencies = [
 [[package]]
 name = "candle-nn"
 version = "0.1.0"
-source = "git+https://github.com/FerrisMind/candle?rev=3cc6736812fe39332eeb07bd5339a562a786ed79#3cc6736812fe39332eeb07bd5339a562a786ed79"
+source = "git+https://github.com/FerrisMind/candle?rev=0a1ff58fef2cbfe5602db2f3239abf949b925f42#0a1ff58fef2cbfe5602db2f3239abf949b925f42"
 dependencies = [
  "candle-core 0.1.0",
  "candle-metal-kernels",
@@ -619,7 +619,7 @@ dependencies = [
 [[package]]
 name = "candle-transformers"
 version = "0.1.0"
-source = "git+https://github.com/FerrisMind/candle?rev=3cc6736812fe39332eeb07bd5339a562a786ed79#3cc6736812fe39332eeb07bd5339a562a786ed79"
+source = "git+https://github.com/FerrisMind/candle?rev=0a1ff58fef2cbfe5602db2f3239abf949b925f42#0a1ff58fef2cbfe5602db2f3239abf949b925f42"
 dependencies = [
  "byteorder",
  "candle-core 0.1.0",
@@ -637,12 +637,12 @@ dependencies = [
 [[package]]
 name = "candle-vulkan-kernels"
 version = "0.1.0"
-source = "git+https://github.com/FerrisMind/candle?rev=3cc6736812fe39332eeb07bd5339a562a786ed79#3cc6736812fe39332eeb07bd5339a562a786ed79"
+source = "git+https://github.com/FerrisMind/candle?rev=0a1ff58fef2cbfe5602db2f3239abf949b925f42#0a1ff58fef2cbfe5602db2f3239abf949b925f42"
 
 [[package]]
 name = "candle-wgpu-kernels"
 version = "0.1.0"
-source = "git+https://github.com/FerrisMind/candle?rev=3cc6736812fe39332eeb07bd5339a562a786ed79#3cc6736812fe39332eeb07bd5339a562a786ed79"
+source = "git+https://github.com/FerrisMind/candle?rev=0a1ff58fef2cbfe5602db2f3239abf949b925f42#0a1ff58fef2cbfe5602db2f3239abf949b925f42"
 
 [[package]]
 name = "cast"
