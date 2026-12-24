@@ -35,6 +35,14 @@ https://github.com/user-attachments/assets/0a9f766f-68d3-482a-9c94-c55d0c355808
 
 ![Сравнение на видео](.github/assets/compare_table_video.gif)
 
+### Официальные примеры мешей: Python reference vs Lux3D q8_0 / F16
+
+Строки: TripoSR / TripoSG / TRELLIS.2. Столбцы слева направо: Python reference (upstream defaults: F32 для TripoSR, f16 для TripoSG/TRELLIS.2) → Lux3D (RTX 3060, CUDA q8_0; для TRELLIS.2 F16 policy 512/12) → Lux3D (RX 570, Vulkan q8_0; для TRELLIS.2 F16 policy 512/12).
+
+Общий масштаб и выровненный display yaw на строку; TripoSG сравнивает clay-геометрию, TRELLIS.2 — текстурированные PBR-меши (512 pipeline, 12 шагов).
+
+![Сравнение мешей](.github/assets/compare_table_meshes.gif)
+
 ## Что это?
 
 Lux3D / candle-3d — Rust 2024 workspace, который запускает модели 3D-реконструкции

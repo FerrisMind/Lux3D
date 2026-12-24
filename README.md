@@ -35,6 +35,14 @@ Video:
 
 ![Video comparison](.github/assets/compare_table_video.gif)
 
+### Official mesh examples: Python reference vs Lux3D q8_0 / F16
+
+Rows: TripoSR / TripoSG / TRELLIS.2. Columns left to right: Python reference (upstream defaults: F32 for TripoSR, f16 for TripoSG/TRELLIS.2) → Lux3D (RTX 3060, CUDA q8_0; TRELLIS.2 F16 policy 512/12) → Lux3D (RX 570, Vulkan q8_0; TRELLIS.2 F16 policy 512/12).
+
+Shared scale per row with aligned display yaw; TripoSG compares clay geometry, TRELLIS.2 compares textured PBR meshes (512 pipeline, 12 steps).
+
+![Mesh comparison](.github/assets/compare_table_meshes.gif)
+
 ## What is this?
 
 Lux3D / candle-3d is a Rust 2024 workspace that runs 3D reconstruction and

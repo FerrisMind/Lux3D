@@ -35,6 +35,14 @@ Vídeo:
 
 ![Comparação em vídeo](.github/assets/compare_table_video.gif)
 
+### Exemplos oficiais de malhas: referência Python vs Lux3D q8_0 / F16
+
+Linhas: TripoSR / TripoSG / TRELLIS.2. Colunas da esquerda para a direita: referência Python (padrões upstream: F32 para TripoSR, f16 para TripoSG/TRELLIS.2) → Lux3D (RTX 3060, CUDA q8_0; TRELLIS.2 política F16 512/12) → Lux3D (RX 570, Vulkan q8_0; TRELLIS.2 política F16 512/12).
+
+Escala compartilhada por linha e yaw de exibição alinhado; TripoSG compara geometria clay, TRELLIS.2 compara malhas PBR texturizadas (pipeline 512, 12 passos).
+
+![Comparação de malhas](.github/assets/compare_table_meshes.gif)
+
 ## O que é isto?
 
 Lux3D / candle-3d é um workspace Rust 2024 que executa modelos de reconstrução e
